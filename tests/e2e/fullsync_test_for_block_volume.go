@@ -117,6 +117,12 @@ var _ bool = ginkgo.Describe("full-sync-test", func() {
 
 		labelKey = "app"
 		labelValue = "e2e-fullsync"
+
+		if guestCluster {
+			svcClient, svNamespace := getSvcClientAndNamespace()
+			setResourceQuota(svcClient, svNamespace, rqLimit)
+		}
+
 	})
 
 	ginkgo.AfterEach(func() {
@@ -130,6 +136,7 @@ var _ bool = ginkgo.Describe("full-sync-test", func() {
 		}
 		if guestCluster {
 			svcClient, svNamespace := getSvcClientAndNamespace()
+			setResourceQuota(svcClient, svNamespace, rqLimit)
 			dumpSvcNsEventsOnTestFailure(svcClient, svNamespace)
 		}
 	})
@@ -224,7 +231,7 @@ var _ bool = ginkgo.Describe("full-sync-test", func() {
 		if vanillaCluster {
 			ginkgo.By("CNS_TEST: Running for vanilla k8s setup")
 			sc, pvc, err = createPVCAndStorageClass(ctx, client, namespace, nil, nil, "", nil, "", false, "")
-		} else {
+		} else if supervisorCluster {
 			ginkgo.By("CNS_TEST: Running for WCP setup")
 			profileID := e2eVSphere.GetSpbmPolicyID(storagePolicyName)
 			scParameters[scParamStoragePolicyID] = profileID
@@ -313,7 +320,7 @@ var _ bool = ginkgo.Describe("full-sync-test", func() {
 		if vanillaCluster {
 			ginkgo.By("CNS_TEST: Running for vanilla k8s setup")
 			sc, pvc, err = createPVCAndStorageClass(ctx, client, namespace, nil, nil, "", nil, "", false, "")
-		} else {
+		} else if supervisorCluster {
 			ginkgo.By("CNS_TEST: Running for WCP setup")
 			profileID := e2eVSphere.GetSpbmPolicyID(storagePolicyName)
 			scParameters[scParamStoragePolicyID] = profileID
@@ -788,7 +795,7 @@ var _ bool = ginkgo.Describe("full-sync-test", func() {
 			9.	delete pvc1
 	*/
 	ginkgo.It("[ef-wcp][csi-block-vanilla][csi-supervisor][csi-guest][csi-block-vanilla-serialized][pq-vanilla-block]"+
-		"[pq-n1-vanilla-block][pq-n2-vanilla-block][pq-vks][pq-vks-n1][pq-vks-n2]Attach volume to a new pod when CNS"+
+		"[pq-n1-vanilla-block][pq-n2-vanilla-block][vks-exp-nonprod] Attach volume to a new pod when CNS"+
 		" is down and verify volume metadata in CNS post full sync", ginkgo.Label(p1, negative, block, vanilla, wcp,
 		tkg, core, vc70), func() {
 		ctx, cancel := context.WithCancel(context.Background())

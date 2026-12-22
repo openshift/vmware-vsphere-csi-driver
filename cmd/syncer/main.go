@@ -104,7 +104,7 @@ func main() {
 	if *enableProfileServer {
 		go func() {
 			log.Info("Starting the http server to expose profiling metrics..")
-			err := http.ListenAndServe(":9501", nil)
+			err := http.ListenAndServe("127.0.0.1:9501", nil)
 			if err != nil {
 				log.Fatalf("Unable to start profiling server: %s", err)
 			}
@@ -275,8 +275,7 @@ func initSyncerComponents(ctx context.Context, clusterFlavor cnstypes.CnsCluster
 		}
 		var configInfo *config.ConfigurationInfo
 		var err error
-		if clusterFlavor == cnstypes.CnsClusterFlavorVanilla &&
-			commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.CSIInternalGeneratedClusterID) {
+		if clusterFlavor == cnstypes.CnsClusterFlavorVanilla {
 			configInfo, err = syncer.SyncerInitConfigInfo(ctx)
 			if err != nil {
 				log.Errorf("failed to initialize the configInfo. Err: %+v", err)

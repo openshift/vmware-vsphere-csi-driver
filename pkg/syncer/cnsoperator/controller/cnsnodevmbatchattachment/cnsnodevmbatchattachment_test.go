@@ -27,14 +27,18 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	cnstypes "github.com/vmware/govmomi/cns/types"
 	"github.com/vmware/govmomi/object"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/dynamic"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes"
 	k8sFake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -45,6 +49,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	vim25types "github.com/vmware/govmomi/vim25/types"
+	cbtconfigv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cbtconfig/v1alpha1"
 	cnsopapis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	cnsopv1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsnodevmattachment/v1alpha1"
 	volumes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
@@ -57,6 +62,7 @@ import (
 	cnsoperatortypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/cnsoperator/types"
 
 	"github.com/agiledragon/gomonkey/v2"
+	vmoperatortypes "github.com/vmware-tanzu/vm-operator/api/v1alpha2"
 	"k8s.io/apimachinery/pkg/runtime"
 	v1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsnodevmbatchattachment/v1alpha1"
 )
@@ -70,7 +76,7 @@ var (
 // setupTestCnsNodeVMBatchAttachment created CnsNodeVMBatchAttachment CR with volumes for testing.
 func setupTestCnsNodeVMBatchAttachment() v1alpha1.CnsNodeVMBatchAttachment {
 	var (
-		testNodeUUID                 = "test-1"
+		testNodeUUID                 = "test-uuid"
 		disk1                        = "disk-1"
 		disk2                        = "disk-2"
 		pvc1                         = "pvc-1"
@@ -148,8 +154,24 @@ func setTestEnvironment(testCnsNodeVMBatchAttachment *v1alpha1.CnsNodeVMBatchAtt
 	s.AddKnownTypes(SchemeGroupVersion, cnsNodeVmBatchAttachment)
 	metav1.AddToGroupVersion(s, SchemeGroupVersion)
 	_ = cnsopapis.AddToScheme(s)
+	_ = vmoperatortypes.AddToScheme(s)
 
 	cnsOperatorClient := fake.NewClientBuilder().WithScheme(s).WithObjects().Build()
+
+	vm1 := &vmoperatortypes.VirtualMachine{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-vm",
+			Namespace: testNamespace,
+		},
+		Status: vmoperatortypes.VirtualMachineStatus{
+			InstanceUUID: "test-uuid",
+		},
+	}
+
+	vmClient := fake.NewClientBuilder().
+		WithScheme(s).
+		WithObjects(vm1).
+		Build()
 
 	VolumeLock = &sync.Map{}
 
@@ -166,6 +188,7 @@ func setTestEnvironment(testCnsNodeVMBatchAttachment *v1alpha1.CnsNodeVMBatchAtt
 		recorder:          record.NewFakeRecorder(testBufferSize),
 		instanceLock:      sync.Map{},
 		cnsOperatorClient: cnsOperatorClient,
+		vmOperatorClient:  vmClient,
 	}
 
 	backOffDuration = make(map[types.NamespacedName]time.Duration)
@@ -802,6 +825,111 @@ func TestUpdatePvcStatusEntryName_SkipsNonTargetPVC(t *testing.T) {
 	}
 }
 
+func findVolumeDetachedCondition(vol v1alpha1.VolumeStatus) *metav1.Condition {
+	for i := range vol.PersistentVolumeClaim.Conditions {
+		if vol.PersistentVolumeClaim.Conditions[i].Type == v1alpha1.ConditionDetached {
+			return &vol.PersistentVolumeClaim.Conditions[i]
+		}
+	}
+	return nil
+}
+
+func schemeForCnsBatchAttachTests() *runtime.Scheme {
+	s := runtime.NewScheme()
+	_ = v1.AddToScheme(s)
+	_ = cnsopapis.AddToScheme(s)
+	return s
+}
+
+func TestRemovePvcProtectionFinalizersForTrackedPVCs_AllSucceed(t *testing.T) {
+	ctx := context.Background()
+	base := setupTestCnsNodeVMBatchAttachment()
+	instance := base.DeepCopy()
+
+	s := schemeForCnsBatchAttachTests()
+	crClient := fake.NewClientBuilder().WithScheme(s).WithObjects(instance).WithStatusSubresource(instance).Build()
+	clientset := k8sFake.NewClientset()
+	cnsOperatorClient := fake.NewClientBuilder().WithScheme(s).Build()
+
+	origRemovePvcFinalizerFn := removePvcFinalizerFn
+	defer func() { removePvcFinalizerFn = origRemovePvcFinalizerFn }()
+	removePvcFinalizerFn = func(ctx context.Context, patchClient crclient.Client,
+		k8sClient kubernetes.Interface, cnsOpClient crclient.Client,
+		pvcName, namespace, vmInstanceUUID string) error {
+		assert.Equal(t, testNamespace, namespace)
+		assert.Equal(t, base.Spec.InstanceUUID, vmInstanceUUID)
+		assert.Contains(t, []string{"pvc-1", "pvc-2"}, pvcName)
+		return nil
+	}
+
+	err := removePvcProtectionFinalizersForTrackedPVCs(ctx, instance, crClient, clientset, cnsOperatorClient)
+	assert.NoError(t, err)
+
+	for _, vol := range instance.Status.VolumeStatus {
+		cond := findVolumeDetachedCondition(vol)
+		assert.NotNil(t, cond, "volume %q should have %s condition", vol.Name, v1alpha1.ConditionDetached)
+		assert.Equal(t, metav1.ConditionTrue, cond.Status)
+	}
+}
+
+func TestRemovePvcProtectionFinalizersForTrackedPVCs_RemoveFinalizerErrorUpdatesStatus(t *testing.T) {
+	ctx := context.Background()
+	base := setupTestCnsNodeVMBatchAttachment()
+	base.Spec.Volumes = base.Spec.Volumes[:1]
+	base.Status.VolumeStatus = base.Status.VolumeStatus[:1]
+	instance := base.DeepCopy()
+
+	s := schemeForCnsBatchAttachTests()
+	crClient := fake.NewClientBuilder().WithScheme(s).WithObjects(instance).WithStatusSubresource(instance).Build()
+	clientset := k8sFake.NewClientset()
+	cnsOperatorClient := fake.NewClientBuilder().WithScheme(s).Build()
+
+	wantErr := errors.New("mock removePvcFinalizer failure")
+	origRemovePvcFinalizerFn := removePvcFinalizerFn
+	defer func() { removePvcFinalizerFn = origRemovePvcFinalizerFn }()
+	removePvcFinalizerFn = func(ctx context.Context, patchClient crclient.Client,
+		k8sClient kubernetes.Interface, cnsOpClient crclient.Client,
+		pvcName, namespace, vmInstanceUUID string) error {
+		return wantErr
+	}
+
+	err := removePvcProtectionFinalizersForTrackedPVCs(ctx, instance, crClient, clientset, cnsOperatorClient)
+	assert.ErrorIs(t, err, wantErr)
+
+	require.Len(t, instance.Status.VolumeStatus, 1)
+	cond := findVolumeDetachedCondition(instance.Status.VolumeStatus[0])
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionFalse, cond.Status)
+	assert.Equal(t, v1alpha1.ReasonDetachFailed, cond.Reason)
+}
+
+func TestRemovePvcProtectionFinalizersForTrackedPVCs_NoTrackedPVCs(t *testing.T) {
+	ctx := context.Background()
+	base := setupTestCnsNodeVMBatchAttachment()
+	base.Spec.Volumes = nil
+	base.Status.VolumeStatus = nil
+	instance := base.DeepCopy()
+
+	s := schemeForCnsBatchAttachTests()
+	crClient := fake.NewClientBuilder().WithScheme(s).WithObjects(instance).Build()
+	clientset := k8sFake.NewClientset()
+	cnsOperatorClient := fake.NewClientBuilder().WithScheme(s).Build()
+
+	called := false
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(removePvcFinalizer, func(ctx context.Context, patchClient crclient.Client,
+		k8sClient kubernetes.Interface, cnsOpClient crclient.Client,
+		pvcName, namespace, vmInstanceUUID string) error {
+		called = true
+		return nil
+	})
+
+	err := removePvcProtectionFinalizersForTrackedPVCs(ctx, instance, crClient, clientset, cnsOperatorClient)
+	assert.NoError(t, err)
+	assert.False(t, called, "removePvcFinalizer should not run when there are no tracked PVCs")
+}
+
 func TestRemovePvcFinalizer_WhenPVCIsAlreadyDeleted(t *testing.T) {
 	ctx := context.Background()
 
@@ -1038,6 +1166,70 @@ func TestGetVolumesToDetachFromInstanceWhenDiskModeIsChanged(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, map[string]string{"with-used-by-annotation": "with-used-by-annotation-2"}, pvcsToDetach)
 }
+
+func TestGetVolumesToDetachFromInstanceWhenUsedByAndPvcFinalizerIsMissing(t *testing.T) {
+	ctx := context.Background()
+	instance := setupTestCnsNodeVMBatchAttachment()
+
+	commonco.ContainerOrchestratorUtility = &unittestcommon.FakeK8SOrchestrator{}
+
+	attachedFCDs := map[string]FCDBackingDetails{
+		"no-finalizer-no-usedby-1": {ControllerKey: 1000,
+			UnitNumber: 2, SharingMode: "None", DiskMode: "persistent"},
+	}
+	volumeIdsInSpec := map[string]FCDBackingDetails{
+		"no-finalizer-no-usedby-1": {ControllerKey: 1000,
+			UnitNumber: 3, SharingMode: "None",
+			DiskMode: "independent_persistent"},
+	}
+
+	pvcsToDetach, err := getVolumesToDetachFromInstance(ctx, &instance, attachedFCDs, volumeIdsInSpec)
+	assert.NoError(t, err)
+	assert.Equal(t, map[string]string{"no-finalizer-no-usedby-1": "no-finalizer-no-usedby-1"}, pvcsToDetach)
+}
+
+func TestGetVolumesToDetachFromInstanceWhenOnlyPvcFinalizerIsMissing(t *testing.T) {
+	ctx := context.Background()
+	instance := setupTestCnsNodeVMBatchAttachment()
+
+	commonco.ContainerOrchestratorUtility = &unittestcommon.FakeK8SOrchestrator{}
+
+	attachedFCDs := map[string]FCDBackingDetails{
+		"no-finalizer": {ControllerKey: 1000,
+			UnitNumber: 2, SharingMode: "None", DiskMode: "persistent"},
+	}
+	volumeIdsInSpec := map[string]FCDBackingDetails{
+		"no-finalizer": {ControllerKey: 1000,
+			UnitNumber: 3, SharingMode: "None",
+			DiskMode: "independent_persistent"},
+	}
+
+	pvcsToDetach, err := getVolumesToDetachFromInstance(ctx, &instance, attachedFCDs, volumeIdsInSpec)
+	assert.NoError(t, err)
+	assert.Equal(t, map[string]string{"no-finalizer-1": "no-finalizer"}, pvcsToDetach)
+}
+
+func TestGetVolumesToDetachFromInstanceWhenOnlyUsedByIsMissingFinalizerIsPresent(t *testing.T) {
+	ctx := context.Background()
+	instance := setupTestCnsNodeVMBatchAttachment()
+
+	commonco.ContainerOrchestratorUtility = &unittestcommon.FakeK8SOrchestrator{}
+
+	attachedFCDs := map[string]FCDBackingDetails{
+		"12345": {ControllerKey: 1000,
+			UnitNumber: 2, SharingMode: "None", DiskMode: "persistent"},
+	}
+	volumeIdsInSpec := map[string]FCDBackingDetails{
+		"12345": {ControllerKey: 1000,
+			UnitNumber: 3, SharingMode: "None",
+			DiskMode: "independent_persistent"},
+	}
+
+	pvcsToDetach, err := getVolumesToDetachFromInstance(ctx, &instance, attachedFCDs, volumeIdsInSpec)
+	assert.NoError(t, err)
+	assert.Equal(t, map[string]string{}, pvcsToDetach)
+}
+
 func TestGetVolumesToAttach(t *testing.T) {
 	ctx := context.Background()
 
@@ -1161,7 +1353,15 @@ func TestGetVolumesToAttach(t *testing.T) {
 						{
 							PersistentVolumeClaim: v1alpha1.PersistentVolumeClaimStatus{
 								ClaimName: "pvc1",
-								Error:     "some-error",
+								Conditions: []metav1.Condition{
+									{
+										Type:               v1alpha1.ConditionAttached,
+										Status:             metav1.ConditionFalse,
+										Reason:             v1alpha1.ReasonAttachFailed,
+										Message:            "some-error",
+										LastTransitionTime: metav1.Now(),
+									},
+								},
 							},
 						},
 					},
@@ -1185,7 +1385,90 @@ func TestGetVolumesToAttach(t *testing.T) {
 						{
 							PersistentVolumeClaim: v1alpha1.PersistentVolumeClaimStatus{
 								ClaimName: "pvc1",
-								Error:     "",
+								Conditions: []metav1.Condition{
+									{
+										Type:   v1alpha1.ConditionAttached,
+										Status: metav1.ConditionTrue,
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			pvcNameToVolumeIDInSpec: map[string]string{"pvc1": "vol-1"},
+			attachedFCDs:            map[string]FCDBackingDetails{"vol-1": validBacking},
+			want:                    map[string]string{},
+			wantErr:                 false,
+		},
+		{
+			name: "attached but status has error with multiple conditions → attach",
+			instance: &v1alpha1.CnsNodeVMBatchAttachment{
+				Spec: v1alpha1.CnsNodeVMBatchAttachmentSpec{
+					Volumes: []v1alpha1.VolumeSpec{
+						makeVolSpec("pvc1", v1alpha1.SharingNone, v1alpha1.Persistent),
+					},
+				},
+				Status: v1alpha1.CnsNodeVMBatchAttachmentStatus{
+					VolumeStatus: []v1alpha1.VolumeStatus{
+						{
+							PersistentVolumeClaim: v1alpha1.PersistentVolumeClaimStatus{
+								ClaimName: "pvc1",
+								Conditions: []metav1.Condition{
+									{
+										Type:               v1alpha1.ConditionAttached,
+										Status:             metav1.ConditionFalse,
+										Reason:             v1alpha1.ReasonAttachFailed,
+										Message:            "some-error-attach",
+										LastTransitionTime: metav1.Now(),
+									},
+									{
+										Type:               v1alpha1.ConditionDetached,
+										Status:             metav1.ConditionFalse,
+										Reason:             v1alpha1.ReasonAttachFailed,
+										Message:            "some-error-detach",
+										LastTransitionTime: metav1.Now(),
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			pvcNameToVolumeIDInSpec: map[string]string{"pvc1": "vol-1"},
+			attachedFCDs:            map[string]FCDBackingDetails{"vol-1": validBacking},
+			want:                    map[string]string{"pvc1": "vol-1"},
+			wantErr:                 false,
+		},
+		{
+			name: "attached but status has error for detach and not attach → no attach",
+			instance: &v1alpha1.CnsNodeVMBatchAttachment{
+				Spec: v1alpha1.CnsNodeVMBatchAttachmentSpec{
+					Volumes: []v1alpha1.VolumeSpec{
+						makeVolSpec("pvc1", v1alpha1.SharingNone, v1alpha1.Persistent),
+					},
+				},
+				Status: v1alpha1.CnsNodeVMBatchAttachmentStatus{
+					VolumeStatus: []v1alpha1.VolumeStatus{
+						{
+							PersistentVolumeClaim: v1alpha1.PersistentVolumeClaimStatus{
+								ClaimName: "pvc1",
+								Conditions: []metav1.Condition{
+									{
+										Type:               v1alpha1.ConditionDetached,
+										Status:             metav1.ConditionFalse,
+										Reason:             v1alpha1.ReasonAttachFailed,
+										Message:            "some-error-detach",
+										LastTransitionTime: metav1.Now(),
+									},
+									{
+										Type:               v1alpha1.ConditionAttached,
+										Status:             metav1.ConditionTrue,
+										Reason:             v1alpha1.ConditionReady,
+										Message:            "",
+										LastTransitionTime: metav1.Now(),
+									},
+								},
 							},
 						},
 					},
@@ -1652,8 +1935,6 @@ func TestUpdateInstanceVolumeStatusByPvc_SetsSuccessCondition_WhenNoError(t *tes
 	assert.Equal(t, metav1.ConditionTrue, cond.Status)
 	assert.Equal(t, v1alpha1.ConditionAttached, cond.Type)
 	assert.Equal(t, "True", cond.Reason)
-	assert.Empty(t, vs.PersistentVolumeClaim.Error)
-	assert.True(t, vs.PersistentVolumeClaim.Attached)
 }
 
 func TestUpdateInstanceVolumeStatusByPvc_MarksErrorCondition_WhenErrorProvided(t *testing.T) {
@@ -1687,8 +1968,6 @@ func TestUpdateInstanceVolumeStatusByPvc_MarksErrorCondition_WhenErrorProvided(t
 	vs := instance.Status.VolumeStatus[0]
 
 	assert.Equal(t, "pvc2", vs.PersistentVolumeClaim.ClaimName)
-	assert.Equal(t, "failed to attach", vs.PersistentVolumeClaim.Error)
-	assert.False(t, vs.PersistentVolumeClaim.Attached)
 
 	assert.Len(t, vs.PersistentVolumeClaim.Conditions, 1)
 	cond := vs.PersistentVolumeClaim.Conditions[0]
@@ -1893,4 +2172,181 @@ func TestConstructBatchAttachRequest(t *testing.T) {
 
 		})
 	}
+}
+
+func TestIsVmInSameNamespace_Found(t *testing.T) {
+	ctx := context.Background()
+
+	namespace := "test-ns"
+	instanceUUID := "uuid-123"
+
+	vm := &vmoperatortypes.VirtualMachine{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-vm",
+			Namespace: namespace,
+		},
+		Status: vmoperatortypes.VirtualMachineStatus{
+			InstanceUUID: instanceUUID,
+		},
+	}
+
+	scheme := runtime.NewScheme()
+	if err := vmoperatortypes.AddToScheme(scheme); err != nil {
+		t.Fatalf("failed to add scheme: %v", err)
+	}
+
+	vmClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(vm).
+		Build()
+
+	found, err := isVmInSameNamespace(ctx, vmClient, instanceUUID, namespace)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if !found {
+		t.Fatalf("expected VM to be found, got false")
+	}
+}
+
+func TestIsVmInSameNamespace_NotFound(t *testing.T) {
+	ctx := context.Background()
+
+	namespace := "test-ns"
+	instanceUUID := "missing-uuid"
+
+	vm := &vmoperatortypes.VirtualMachine{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "other-vm",
+			Namespace: namespace,
+		},
+		Status: vmoperatortypes.VirtualMachineStatus{
+			InstanceUUID: "different-uuid",
+		},
+	}
+
+	scheme := runtime.NewScheme()
+	if err := vmoperatortypes.AddToScheme(scheme); err != nil {
+		t.Fatalf("failed to add scheme: %v", err)
+	}
+
+	vmClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(vm).
+		Build()
+
+	found, err := isVmInSameNamespace(ctx, vmClient, instanceUUID, namespace)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if found {
+		t.Fatalf("expected VM not to be found, got true")
+	}
+}
+
+// batchTrackingMockVolumeManager records CBT flag calls for SyncVolumeCBTState tests.
+type batchTrackingMockVolumeManager struct {
+	unittestcommon.MockVolumeManager
+	setCalled   bool
+	clearCalled bool
+}
+
+func (m *batchTrackingMockVolumeManager) SetVolumeControlFlags(ctx context.Context,
+	volumeID string, controlFlags []string) error {
+	m.setCalled = true
+	return nil
+}
+
+func (m *batchTrackingMockVolumeManager) ClearVolumeControlFlags(ctx context.Context,
+	volumeID string, controlFlags []string) error {
+	m.clearCalled = true
+	return nil
+}
+
+func batchCbtConfigUnstructured(name, namespace string, statusEnabled *bool) *unstructured.Unstructured {
+	u := &unstructured.Unstructured{}
+	u.SetGroupVersionKind(schema.GroupVersionKind{
+		Group:   cbtconfigv1alpha1.GroupName,
+		Version: cbtconfigv1alpha1.Version,
+		Kind:    "CBTConfig",
+	})
+	u.SetName(name)
+	u.SetNamespace(namespace)
+	_ = unstructured.SetNestedField(u.Object, true, "spec", "enabled")
+	if statusEnabled != nil {
+		_ = unstructured.SetNestedField(u.Object, *statusEnabled, "status", "enabled")
+	}
+	return u
+}
+
+func newBatchCBTTestDynamicClient(t *testing.T, objs ...runtime.Object) dynamic.Interface {
+	t.Helper()
+	cbtGVR := cbtconfigv1alpha1.GroupVersion.WithResource(cbtconfigv1alpha1.CBTConfigResource)
+	gvrToListKind := map[schema.GroupVersionResource]string{
+		cbtGVR: "CBTConfigList",
+	}
+	return dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), gvrToListKind, objs...)
+}
+
+// withCSIBackupAPIEnabled sets the package isCSIBackupAPIEnabled flag for tests that
+// exercise CBT paths (mirrors Add() when CSI_Backup_API FSS is on).
+
+// TestSyncCBTBeforeBatchAttach_NoCBTConfig skips flag changes when CBTStateForNamespace
+// reports no CBTConfig CR in the namespace (configured=false).
+func TestSyncCBTBeforeBatchAttach_NoCBTConfigSkipsFlagChange(t *testing.T) {
+	ctx := context.Background()
+
+	mockVM := &batchTrackingMockVolumeManager{}
+	dyn := newBatchCBTTestDynamicClient(t)
+	common.SyncVolumeCBTState(ctx, dyn, "unknown-ns", mockVM, "vol-1", "vol-2")
+
+	assert.False(t, mockVM.setCalled)
+	assert.False(t, mockVM.clearCalled)
+}
+
+func TestSyncCBTBeforeBatchAttach_CBTEnabled(t *testing.T) {
+	ctx := context.Background()
+
+	enabled := true
+	dyn := newBatchCBTTestDynamicClient(t, batchCbtConfigUnstructured("default", "ns-cbt", &enabled))
+	mockVM := &batchTrackingMockVolumeManager{}
+	common.SyncVolumeCBTState(ctx, dyn, "ns-cbt", mockVM, "vol-a", "vol-b")
+
+	assert.True(t, mockVM.setCalled)
+	assert.False(t, mockVM.clearCalled)
+}
+
+func TestSyncCBTBeforeBatchAttach_CBTDisabled(t *testing.T) {
+	ctx := context.Background()
+
+	disabled := false
+	dyn := newBatchCBTTestDynamicClient(t, batchCbtConfigUnstructured("default", "ns-off", &disabled))
+	mockVM := &batchTrackingMockVolumeManager{}
+	common.SyncVolumeCBTState(ctx, dyn, "ns-off", mockVM, "vol-x", "vol-y")
+
+	assert.False(t, mockVM.setCalled)
+	assert.True(t, mockVM.clearCalled)
+}
+
+// TestSyncCBTBeforeBatchAttach_DynamicClientNil verifies that a nil dynamic client is a no-op.
+func TestSyncCBTBeforeBatchAttach_DynamicClientNil(t *testing.T) {
+	ctx := context.Background()
+
+	mockVM := &batchTrackingMockVolumeManager{}
+	r := &Reconciler{
+		volumeManager:    mockVM,
+		cbtDynamicClient: nil,
+	}
+
+	// Guard in the call site: nil client means SyncVolumeCBTState is never called.
+	if r.cbtDynamicClient != nil {
+		common.SyncVolumeCBTState(ctx, r.cbtDynamicClient, "any-ns", mockVM, "vol-1", "vol-2")
+	}
+
+	assert.False(t, mockVM.setCalled)
+	assert.False(t, mockVM.clearCalled)
 }

@@ -6,6 +6,8 @@
 
 package sysprep
 
+import vmopv1a5common "github.com/vmware-tanzu/vm-operator/api/v1alpha5/common"
+
 // Sysprep describes the object representation of a Windows sysprep.xml answer
 // file.
 //
@@ -42,6 +44,21 @@ type Sysprep struct {
 
 	// UserData is a representation of the Sysprep UserData key.
 	UserData UserData `json:"userData"`
+
+	// +optional
+
+	// ExpirePasswordAfterNextLogin indicates whether or not the local Administrators
+	// group accounts are required to change their password after the next login.
+	ExpirePasswordAfterNextLogin bool `json:"expirePasswordAfterNextLogin,omitempty"`
+
+	// +optional
+
+	// ScriptText describes the script to run before and after customization. The
+	// script must be a Windows batch file.
+	//
+	// Please see https://knowledge.broadcom.com/external/article?legacyId=1026614
+	// for script examples.
+	ScriptText *vmopv1a5common.ValueOrSecretKeySelector `json:"scriptText,omitempty"`
 }
 
 // GUIRunOnce maps to the GuiRunOnce key in the sysprep.xml answer file.
@@ -97,6 +114,7 @@ type GUIUnattended struct {
 	// `password`.
 	Password *PasswordSecretKeySelector `json:"password,omitempty"`
 
+	// +optional
 	// +kubebuilder:default=85
 	// +kubebuilder:validation:Minimum=0
 
@@ -106,7 +124,7 @@ type GUIUnattended struct {
 	// https://bit.ly/3Rzv8oL.
 	//
 	// Defaults to UTC.
-	TimeZone int32 `json:"timeZone"`
+	TimeZone int32 `json:"timeZone,omitempty"`
 }
 
 // PasswordSecretKeySelector references the password value from a Secret resource.
@@ -205,8 +223,14 @@ type LicenseFilePrintData struct {
 // personal data pertaining to the owner of the virtual machine.
 type UserData struct {
 
+	// +required
+	// +kubebuilder:validation:MinLength=1
+
 	// FullName is the user's full name.
 	FullName string `json:"fullName"`
+
+	// +required
+	// +kubebuilder:validation:MinLength=1
 
 	// OrgName is the name of the user's organization.
 	OrgName string `json:"orgName"`

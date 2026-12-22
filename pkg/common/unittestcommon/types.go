@@ -174,6 +174,15 @@ func (m *MockVolumeManager) ExpandVolume(ctx context.Context, volumeID string, s
 func (m *MockVolumeManager) ResetManager(ctx context.Context, vcenter *vsphere.VirtualCenter) error {
 	return nil
 }
+func (m *MockVolumeManager) QueryFCDAllocatedBlocks(ctx context.Context,
+	volumeID, snapshotID string, startingOffset uint64, maxResults uint32) ([]cnsvolume.AllocatedArea, uint64, error) {
+	return nil, 0, nil
+}
+func (m *MockVolumeManager) QueryFCDChangedBlocks(ctx context.Context,
+	volumeID, targetSnapshotID, baseChangeID string, startingOffset uint64, maxResults uint32) (
+	[]cnsvolume.ChangedArea, uint64, error) {
+	return nil, 0, nil
+}
 func (m *MockVolumeManager) ConfigureVolumeACLs(ctx context.Context, spec cnstypes.CnsVolumeACLConfigureSpec) error {
 	return nil
 }
@@ -185,6 +194,12 @@ func (m *MockVolumeManager) RetrieveVStorageObject(ctx context.Context,
 	return nil, nil
 }
 func (m *MockVolumeManager) ProtectVolumeFromVMDeletion(ctx context.Context, volumeID string) error {
+	return nil
+}
+func (m *MockVolumeManager) SetVolumeControlFlags(ctx context.Context, volumeID string, controlFlags []string) error {
+	return nil
+}
+func (m *MockVolumeManager) ClearVolumeControlFlags(ctx context.Context, volumeID string, controlFlags []string) error {
 	return nil
 }
 func (m *MockVolumeManager) CreateSnapshot(ctx context.Context, volumeID string, desc string,
@@ -226,4 +241,8 @@ func (m *MockVolumeManager) BatchAttachVolumes(ctx context.Context,
 func (m *MockVolumeManager) SyncVolume(ctx context.Context,
 	syncVolumeSpecs []cnstypes.CnsSyncVolumeSpec) (string, error) {
 	return "", nil
+}
+
+func (m *MockVolumeManager) ReRegisterVolume(ctx context.Context, volumeID string) error {
+	return nil
 }

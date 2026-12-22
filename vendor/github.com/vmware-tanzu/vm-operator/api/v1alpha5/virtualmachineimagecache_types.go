@@ -23,15 +23,25 @@ const (
 )
 
 type VirtualMachineImageCacheLocationSpec struct {
+
+	// +required
+	// +kubebuilder:validation:MinLength=1
+
 	// DatacenterID describes the ID of the datacenter to which the image should
 	// be cached.
 	DatacenterID string `json:"datacenterID"`
+
+	// +required
+	// +kubebuilder:validation:MinLength=1
 
 	// ProfileID describes the ID of the storage profile used to cache the
 	// image.
 	// Please note, this profile *must* include the datastore specified by the
 	// datastoreID field.
 	ProfileID string `json:"profileID"`
+
+	// +required
+	// +kubebuilder:validation:MinLength=1
 
 	// DatastoreID describes the ID of the datastore to which the image should
 	// be cached.
@@ -118,6 +128,11 @@ type VirtualMachineImageCacheFileStatus struct {
 
 	// Type describes the type of file.
 	Type VirtualMachineImageCacheFileType `json:"type"`
+
+	// +optional
+
+	// Name describes the original name of the file.
+	Name string `json:"name,omitempty"`
 
 	// +optional
 
@@ -222,7 +237,6 @@ func (i *VirtualMachineImageCache) SetConditions(conditions []metav1.Condition) 
 
 // +kubebuilder:object:root=true
 // +kubebuilder:resource:scope=Namespaced,shortName=vmic;vmicache;vmimagecache
-// +kubebuilder:storageversion
 // +kubebuilder:subresource:status
 
 // VirtualMachineImageCache is the schema for the

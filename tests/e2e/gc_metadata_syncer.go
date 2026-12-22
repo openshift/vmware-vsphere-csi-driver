@@ -44,7 +44,6 @@ var _ = ginkgo.Describe("[csi-guest] pvCSI metadata syncer tests", func() {
 	var (
 		client                     clientset.Interface
 		namespace                  string
-		svNamespace                string
 		scParameters               map[string]string
 		storagePolicyName          string
 		svcPVCName                 string // PVC Name in the Supervisor Cluster
@@ -67,7 +66,6 @@ var _ = ginkgo.Describe("[csi-guest] pvCSI metadata syncer tests", func() {
 	ginkgo.BeforeEach(func() {
 		client = f.ClientSet
 		namespace = getNamespaceToRunTests(f)
-		svcClient, svNamespace = getSvcClientAndNamespace()
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		nodeList, err := fnodes.GetReadySchedulableNodes(ctx, f.ClientSet)
@@ -81,12 +79,7 @@ var _ = ginkgo.Describe("[csi-guest] pvCSI metadata syncer tests", func() {
 		}
 		bootstrap()
 
-		restConfig := getRestConfigClient()
-		_, svNamespace = getSvcClientAndNamespace()
-		setStoragePolicyQuota(ctx, restConfig, storagePolicyName, svNamespace, rqLimit)
-
 		scParameters = make(map[string]string)
-		storagePolicyName = GetAndExpectStringEnvVar(envStoragePolicyNameForSharedDatastores)
 		labelKey = "app"
 		labelValue = "e2e-labels"
 		pvclabelKey = "pvcapp"
@@ -94,6 +87,11 @@ var _ = ginkgo.Describe("[csi-guest] pvCSI metadata syncer tests", func() {
 		pvlabelKey = "pvapp"
 		pvlabelValue = "e2e-labels-pv"
 		isVsanHealthServiceStopped = false
+
+		if guestCluster {
+			svcClient, svNamespace := getSvcClientAndNamespace()
+			setResourceQuota(svcClient, svNamespace, rqLimit)
+		}
 	})
 
 	ginkgo.AfterEach(func() {
@@ -105,6 +103,12 @@ var _ = ginkgo.Describe("[csi-guest] pvCSI metadata syncer tests", func() {
 			startVCServiceWait4VPs(ctx, vcAddress, vsanhealthServiceName, &isVsanHealthServiceStopped)
 		}
 		dumpSvcNsEventsOnTestFailure(svcClient, svNamespace)
+
+		if guestCluster {
+			svcClient, svNamespace := getSvcClientAndNamespace()
+			setResourceQuota(svcClient, svNamespace, rqLimit)
+		}
+
 	})
 
 	// Steps:
@@ -723,7 +727,7 @@ var _ = ginkgo.Describe("[csi-guest] pvCSI metadata syncer tests", func() {
 	// 10. Verify CnsVolumeMetadata CRD in SV are updated.
 	// 11. Wait for labels to be deleted in CNS.
 	// 12. Delete PVC.
-	ginkgo.It("Validate PV and PVC labels are updated/deleted "+
+	ginkgo.It("[vks-exp-nonprod] Validate PV and PVC labels are updated/deleted "+
 		"on CNS", ginkgo.Label(p0, block, tkg, vc70), func() {
 		var err error
 		ctx, cancel := context.WithCancel(context.Background())
@@ -923,7 +927,7 @@ var _ = ginkgo.Describe("[csi-guest] pvCSI metadata syncer tests", func() {
 	// 6. Start vsan-health.
 	// 7. Verify labels are updated on CNS.
 	// 8. Delete PVC in GC.
-	ginkgo.It("[stable-pq-vks][pq-vks][pq-vks-n1][pq-vks-n2] Verify CnsVolumeMetadata updated after "+
+	ginkgo.It("[stable-pq-vks] Verify CnsVolumeMetadata updated after "+
 		"vsan health restart", ginkgo.Label(p1, block, tkg, negative, vc70), func() {
 		var err error
 		ctx, cancel := context.WithCancel(context.Background())
@@ -997,7 +1001,7 @@ var _ = ginkgo.Describe("[csi-guest] pvCSI metadata syncer tests", func() {
 	// 9. Make datastore accessible.
 	// 10. Verify labels are updated on CNS.
 	// 11. Delete PVC.
-	ginkgo.It("[stable-pq-vks][pq-vks][pq-vks-n1][pq-vks-n2] Verify labels are not updated on "+
+	ginkgo.It("[stable-pq-vks] Verify labels are not updated on "+
 		"inaccessible datastore", ginkgo.Label(p1, block, tkg, negative, vc70), func() {
 		var err error
 		var sc *storagev1.StorageClass

@@ -38,7 +38,7 @@ const (
 	VolumeProvisioningModeThickEagerZero VolumeProvisioningMode = "ThickEagerZero"
 )
 
-// +kubebuilder:validation:Enum=IndependentNonPersistent;IndependentPersistent;NonPersistent;Persistent;Dependent
+// +kubebuilder:validation:Enum=IndependentNonPersistent;IndependentPersistent;NonPersistent;Persistent
 
 type VolumeDiskMode string
 
@@ -76,30 +76,23 @@ type VirtualMachineVolume struct {
 	// VirtualMachineVolumeSource represents the location and type of a volume
 	// to mount.
 	VirtualMachineVolumeSource `json:",inline"`
-}
 
-// VirtualMachineVolumeSource represents the source location of a volume to
-// mount. Only one of its members may be specified.
-type VirtualMachineVolumeSource struct {
 	// +optional
+	// +kubebuilder:default=true
 
-	// PersistentVolumeClaim represents a reference to a PersistentVolumeClaim
-	// in the same namespace.
+	// Removable describes whether or not this volume may be removed from
+	// spec.volumes. This is a safety measure that allows users to prevent the
+	// accidental removal of disks from a VM that should not be removed, such as
+	// the VM's boot disk(s).
 	//
-	// More information is available at
-	// https://kubernetes.io/docs/concepts/storage/persistent-volumes#persistentvolumeclaims.
-	PersistentVolumeClaim *PersistentVolumeClaimVolumeSource `json:"persistentVolumeClaim,omitempty"`
-}
-
-// PersistentVolumeClaimVolumeSource is a composite for the Kubernetes
-// corev1.PersistentVolumeClaimVolumeSource and instance storage options.
-type PersistentVolumeClaimVolumeSource struct {
-	corev1.PersistentVolumeClaimVolumeSource `json:",inline" yaml:",inline"`
-
-	// +optional
-
-	// InstanceVolumeClaim is set if the PVC is backed by instance storage.
-	InstanceVolumeClaim *InstanceVolumeClaimVolumeSource `json:"instanceVolumeClaim,omitempty"`
+	// Users may change this value at any time.
+	//
+	// When deploying a VM, disks from the VM image are automatically marked as
+	// removable=false in order to prevent the accidental removal of the disks
+	// needed to boot the VM.
+	//
+	// Defaults to true.
+	Removable *bool `json:"removable,omitempty"`
 
 	// +optional
 
@@ -146,7 +139,6 @@ type PersistentVolumeClaimVolumeSource struct {
 	ControllerBusNumber *int32 `json:"controllerBusNumber,omitempty"`
 
 	// +optional
-	// +kubebuilder:default=SCSI
 
 	// ControllerType describes the type of the controller to which this volume
 	// should be attached.
@@ -157,14 +149,14 @@ type PersistentVolumeClaimVolumeSource struct {
 	//   - IDE                -- 4 total (2 per controller)
 	//   - NVME               -- 256 total (64 per controller)
 	//   - SATA               -- 120 total (30 per controller)
-	//   - SCSI (ParaVirtual) -- 252 total (63 per controller)
+	//   - SCSI (ParaVirtual) -- 256 total (64 per controller)
 	//   - SCSI (BusLogic)    -- 60 total (15 per controller)
 	//   - SCSI (LsiLogic)    -- 60 total (15 per controller)
 	//   - SCSI (LsiLogicSAS) -- 60 total (15 per controller)
 	//
 	// Please note, the number of supported volumes per SCSI controller may seem
 	// off, but remember that a SCSI controller occupies a slot on its own bus.
-	// Thus even though a ParaVirtual SCSI controller supports 64 targets and
+	// Thus even though a ParaVirtual SCSI controller supports 65 targets and
 	// the other types of SCSI controllers support 16 targets, one of the
 	// targets is occupied by the controller itself.
 	//
@@ -174,7 +166,6 @@ type PersistentVolumeClaimVolumeSource struct {
 	ControllerType VirtualControllerType `json:"controllerType,omitempty"`
 
 	// +optional
-	// +kubebuilder:default=Persistent
 
 	// DiskMode describes the desired mode to use when attaching the volume.
 	//
@@ -184,14 +175,16 @@ type PersistentVolumeClaimVolumeSource struct {
 	// Also, any data written to volumes attached as IndependentNonPersistent or
 	// NonPersistent will be discarded when the VM is powered off.
 	//
-	// Defaults to Persistent.
+	// When applicationType=OracleRAC or applicationType=MicrosoftWSFC, this
+	// field defaults to IndependentPersistent.
+	// Otherwise, defaults to Persistent.
 	DiskMode VolumeDiskMode `json:"diskMode,omitempty"`
 
 	// +optional
 
 	// SharingMode describes the volume's desired sharing mode.
 	//
-	// When applicationType=OracleRAC, the field defaults to MultiWriter.
+	// When applicationType=OracleRAC, this field defaults to MultiWriter.
 	// Otherwise, defaults to None.
 	SharingMode VolumeSharingMode `json:"sharingMode,omitempty"`
 
@@ -208,6 +201,47 @@ type PersistentVolumeClaimVolumeSource struct {
 	// Please note the value 7 is invalid if controllerType=SCSI as 7 is the
 	// unit number of the SCSI controller on its own bus.
 	UnitNumber *int32 `json:"unitNumber,omitempty"`
+}
+
+// GetControllerType returns the type of controller to which the disk is
+// attached.
+func (v VirtualMachineVolume) GetControllerType() VirtualControllerType {
+	return v.ControllerType
+}
+
+// GetControllerBusNumber returns the bus number of the controller to which the
+// disk is connected.
+func (v VirtualMachineVolume) GetControllerBusNumber() *int32 {
+	return v.ControllerBusNumber
+}
+
+// GetUnitNumber returns the disk's unit number.
+func (v VirtualMachineVolume) GetUnitNumber() *int32 {
+	return v.UnitNumber
+}
+
+// VirtualMachineVolumeSource represents the source location of a volume to
+// mount. Only one of its members may be specified.
+type VirtualMachineVolumeSource struct {
+	// +optional
+
+	// PersistentVolumeClaim represents a reference to a PersistentVolumeClaim
+	// in the same namespace.
+	//
+	// More information is available at
+	// https://kubernetes.io/docs/concepts/storage/persistent-volumes#persistentvolumeclaims.
+	PersistentVolumeClaim *PersistentVolumeClaimVolumeSource `json:"persistentVolumeClaim,omitempty"`
+}
+
+// PersistentVolumeClaimVolumeSource is a composite for the Kubernetes
+// corev1.PersistentVolumeClaimVolumeSource and instance storage options.
+type PersistentVolumeClaimVolumeSource struct {
+	corev1.PersistentVolumeClaimVolumeSource `json:",inline" yaml:",inline"`
+
+	// +optional
+
+	// InstanceVolumeClaim is set if the PVC is backed by instance storage.
+	InstanceVolumeClaim *InstanceVolumeClaimVolumeSource `json:"instanceVolumeClaim,omitempty"`
 }
 
 // InstanceVolumeClaimVolumeSource contains information about the instance
@@ -240,18 +274,26 @@ type VirtualMachineVolumeCryptoStatus struct {
 // VirtualMachineVolumeStatus defines the observed state of a
 // VirtualMachineVolume instance.
 type VirtualMachineVolumeStatus struct {
-	// Name is the name of the attached volume.
+	// +required
+
+	// Name describes the name of the volume.
 	Name string `json:"name"`
 
 	// +optional
 
-	// ControllerBusNumber describes volume's observed controller's bus number.
-	ControllerBusNumber int32 `json:"controllerBusNumber,omitempty"`
+	// ControllerBusNumber describes the volume's observed controller bus
+	// number.
+	ControllerBusNumber *int32 `json:"controllerBusNumber,omitempty"`
 
 	// +optional
 
-	// ControllerType describes volume's observed controller's type.
+	// ControllerType describes the volume's observed controller type.
 	ControllerType VirtualControllerType `json:"controllerType,omitempty"`
+
+	// +optional
+
+	// UnitNumber describes the volume's observed unit number.
+	UnitNumber *int32 `json:"unitNumber,omitempty"`
 
 	// +kubebuilder:default=Managed
 
@@ -317,6 +359,23 @@ type VirtualMachineVolumeStatus struct {
 	Error string `json:"error,omitempty"`
 }
 
+// GetControllerType returns the type of controller to which the disk is
+// attached.
+func (v VirtualMachineVolumeStatus) GetControllerType() VirtualControllerType {
+	return v.ControllerType
+}
+
+// GetControllerBusNumber returns the bus number of the controller to which the
+// disk is connected.
+func (v VirtualMachineVolumeStatus) GetControllerBusNumber() *int32 {
+	return v.ControllerBusNumber
+}
+
+// GetUnitNumber returns the disk's unit number.
+func (v VirtualMachineVolumeStatus) GetUnitNumber() *int32 {
+	return v.UnitNumber
+}
+
 // SortVirtualMachineVolumeStatuses sorts the provided list of
 // VirtualMachineVolumeStatus objects.
 func SortVirtualMachineVolumeStatuses(s []VirtualMachineVolumeStatus) {
@@ -354,18 +413,39 @@ type VirtualMachineStorageStatus struct {
 	Used *VirtualMachineStorageStatusUsed `json:"usage,omitempty"`
 }
 
+type VirtualMachineStorageStatusUsedSnapshotDetails struct {
+	// +optional
+
+	// VM describes the total storage space used by the VirtualMachine's
+	// VirtualMachineSnapshot, including the space for snapshot's metadata,
+	// memory file, delta disks, etc.
+	VM *resource.Quantity `json:"vm,omitempty"`
+
+	// +optional
+
+	// Volume describes the total storage space used by the VirtualMachine's
+	// VolumeSnapshot, including the space for first class disk(FCD)'s
+	// delta disks.
+	Volume *resource.Quantity `json:"volume,omitempty"`
+}
+
 type VirtualMachineStorageStatusUsed struct {
 	// +optional
 
 	// Disks describes the total storage space used by a VirtualMachine's
-	// non-PVC disks.
+	// disks.
 	Disks *resource.Quantity `json:"disks,omitempty"`
 
 	// +optional
 
+	// Snapshots describes the total storage space used by a VirtualMachine's
+	// snapshots.
+	Snapshots *VirtualMachineStorageStatusUsedSnapshotDetails `json:"snapshots,omitempty"`
+
+	// +optional
+
 	// Other describes the total storage space used by the VirtualMachine's
-	// non disk files, ex. the configuration file, swap space, logs, snapshots,
-	// etc.
+	// non disk files, ex. the configuration file, swap space, logs, etc.
 	Other *resource.Quantity `json:"other,omitempty"`
 }
 
@@ -373,6 +453,6 @@ type VirtualMachineStorageStatusRequested struct {
 	// +optional
 
 	// Disks describes the total storage space requested by a VirtualMachine's
-	// non-PVC disks.
+	// disks.
 	Disks *resource.Quantity `json:"disks,omitempty"`
 }

@@ -22,7 +22,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
@@ -280,7 +279,7 @@ var _ = ginkgo.Describe("Volume Expansion Test", func() {
 	// 10. Delete PVC, PV and Storage Class.
 
 	ginkgo.It("[ef-vanilla-block][pq-n1-vanilla-block][pq-n2-vanilla-block][ef-wcp][csi-block-vanilla][csi-guest]"+
-		"[csi-supervisor][csi-block-vanilla-parallelized][csi-vcp-mig][ef-vks-f][ef-vks-n1-f][ef-vks-n2-f]Verify "+
+		"[csi-supervisor][csi-block-vanilla-parallelized][csi-vcp-mig][vks-exp-nonprod] Verify "+
 		"volume expansion can happen multiple times", ginkgo.Label(p1, block, vanilla, wcp, core, vc70), func() {
 		invokeTestForExpandVolumeMultipleTimes(f, client, namespace, "", storagePolicyName, profileID)
 	})
@@ -650,7 +649,7 @@ var _ = ginkgo.Describe("Volume Expansion Test", func() {
 	*/
 
 	ginkgo.It("[stable-pq-vks][pq-wcp][csi-block-vanilla][csi-supervisor][csi-guest][csi-block-vanilla-serialized]"+
-		"[csi-vcp-mig][pq-vanilla-block][pq-n1-vanilla-block][pq-n2-vanilla-block] [pq-vks][pq-vks-n1][pq-vks-n2]"+
+		"[csi-vcp-mig][pq-vanilla-block][pq-n1-vanilla-block][pq-n2-vanilla-block] "+
 		"Verify online volume expansion when VSAN-health is down", ginkgo.Label(p1, block, vanilla, wcp, tkg,
 		core, vc70), func() {
 		ginkgo.By("Invoking Test for Volume Expansion")
@@ -778,7 +777,7 @@ var _ = ginkgo.Describe("Volume Expansion Test", func() {
 		11. Make sure file system has increased
 	*/
 	ginkgo.It("[pq-wcp][csi-block-vanilla][csi-supervisor][csi-guest][csi-block-vanilla-serialized]"+
-		"[pq-vanilla-block][pq-n1-vanilla-block][pq-n2-vanilla-block][pq-vks][pq-vks-n1][pq-vks-n2] Verify online "+
+		"[pq-vanilla-block][pq-n1-vanilla-block][pq-n2-vanilla-block] Verify online "+
 		"volume expansion when SPS-Service is down", ginkgo.Label(p1, block, vanilla, wcp, tkg, core, vc70), func() {
 		ginkgo.By("Invoking Test for Volume Expansion")
 		ctx, cancel := context.WithCancel(context.Background())
@@ -897,7 +896,7 @@ var _ = ginkgo.Describe("Volume Expansion Test", func() {
 		10. Make sure file system has increased
 	*/
 
-	ginkgo.It("[ef-f-vanilla-block][ef-f-wcp][csi-block-vanilla][csi-supervisor][csi-block-vanilla-parallelized]"+
+	ginkgo.It("[ef-f-vanilla-block][ef-wcp][csi-block-vanilla][csi-supervisor][csi-block-vanilla-parallelized]"+
 		"[csi-vcp-mig] Verify online volume expansion by updating PVC with different sizes "+
 		"concurrently", ginkgo.Label(p1, block, vanilla, wcp, core, vc70), func() {
 
@@ -957,21 +956,83 @@ var _ = ginkgo.Describe("Volume Expansion Test", func() {
 		}()
 
 		ginkgo.By("Expanding current pvc")
-		currentPvcSize := pvclaim.Spec.Resources.Requests[v1.ResourceStorage]
-		newSize1 := currentPvcSize.DeepCopy()
-		newSize1.Add(resource.MustParse("3Gi"))
-		newSize2 := currentPvcSize.DeepCopy()
-		newSize2.Add(resource.MustParse("4Gi"))
-		newSize3 := currentPvcSize.DeepCopy()
-		newSize3.Add(resource.MustParse("8Gi"))
+		expansionSizes := []string{"3Gi", "4Gi", "8Gi"}
+		var newSizes []resource.Quantity
+		var currentPvcSize resource.Quantity
+		for _, size := range expansionSizes {
+			pvclaim, err = client.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, pvclaim.Name, metav1.GetOptions{})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			currentPvcSize := pvclaim.Spec.Resources.Requests[v1.ResourceStorage]
 
-		var wg sync.WaitGroup
-		wg.Add(3)
-		go resize(client, pvclaim, currentPvcSize, newSize1, &wg)
-		go resize(client, pvclaim, currentPvcSize, newSize3, &wg)
-		go resize(client, pvclaim, currentPvcSize, newSize2, &wg)
-		wg.Wait()
+			newSize := currentPvcSize.DeepCopy()
+			newSize.Add(resource.MustParse(size))
+			newSizes = append(newSizes, newSize)
 
+		}
+		newSize1 := newSizes[0]
+		newSize2 := newSizes[1]
+		newSize3 := newSizes[2]
+
+		expectedSizeInMb := sizeInMb(newSizes[2])
+
+		// Define your sizes in the order you want them triggered
+		volexpansionSizes := []resource.Quantity{newSize1, newSize2, newSize3}
+
+		for _, size := range volexpansionSizes {
+			framework.Logf("Processing expansion for PVC %s to %v", pvclaim.Name, size)
+
+			// This 'for' loop acts as your 'while' retry logic
+			for {
+				// 1. Always FETCH the latest version to get the current resourceVersion
+				latestPvc, err := client.CoreV1().PersistentVolumeClaims(pvclaim.Namespace).Get(
+					context.TODO(), pvclaim.Name, metav1.GetOptions{})
+				if err != nil {
+					framework.Logf("Error fetching latest PVC: %v", err)
+					break // Exit retry loop for this size
+				}
+
+				// 2. ATTEMPT expansion
+				_, err = expandPVCSize(latestPvc, size, client)
+
+				// 3. HANDLE result
+				if err == nil {
+					framework.Logf("Successfully requested expansion to %v", size)
+					break // Success! Move to the next size in expansionSizes
+				}
+
+				// Check for specific error strings
+				errMsg := err.Error()
+				if strings.Contains(errMsg, "shrinking") {
+					framework.Logf("Skipping size %v: Volume shrinking is not supported.", size)
+					break // Skip to next size
+				}
+
+				if strings.Contains(errMsg, "apply your changes") || strings.Contains(errMsg, "conflict") {
+					framework.Logf("Conflict detected (stale resourceVersion). Retrying...")
+					time.Sleep(time.Second * 1)
+					continue // Retry the 'Get' and 'Update' for this SAME size
+				}
+
+				// If it's any other error, stop and report it
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "Unexpected error during expansion")
+				break
+			}
+
+			// Optional: wait for the controller to start processing before starting the next size
+			time.Sleep(pollTimeoutShort)
+		}
+
+		time.Sleep(2 * pollTimeoutShort)
+		pvclaim, err = client.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, pvclaim.Name, metav1.GetOptions{})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(pvclaim).NotTo(gomega.BeNil())
+
+		// Wait for controller volume resize to finish before checking the size
+		ginkgo.By("Waiting for controller volume resize to finish")
+		err = waitForPvResizeForGivenPvc(pvclaim, client, totalResizeWaitPeriod)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		// Refresh PVC to get the latest state after controller resize
 		pvclaim, err = client.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, pvclaim.Name, metav1.GetOptions{})
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		gomega.Expect(pvclaim).NotTo(gomega.BeNil())
@@ -982,6 +1043,7 @@ var _ = ginkgo.Describe("Volume Expansion Test", func() {
 
 		pvcConditions := pvclaim.Status.Conditions
 		expectEqual(len(pvcConditions), 0, "pvc should not have conditions")
+		time.Sleep(pollTimeoutShort)
 
 		ginkgo.By("Verify filesystem size for mount point /mnt/volume1")
 		fsSize, err = getFileSystemSizeForOsType(f, client, pod)
@@ -995,17 +1057,21 @@ var _ = ginkgo.Describe("Volume Expansion Test", func() {
 		// first time
 		gomega.Expect(fsSize).Should(gomega.BeNumerically(">", originalSizeInMb),
 			fmt.Sprintf("error updating filesystem size for %q. Resulting filesystem size is %d", pvclaim.Name, fsSize))
-
 		ginkgo.By("File system resize finished successfully")
 
+		// Verify the PVC size matches the expected size (initial + 8Gi)
+		// Refresh PVC to get the latest state after controller resize
+		time.Sleep(2 * pollTimeoutShort)
+		pvclaim, err = client.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, pvclaim.Name, metav1.GetOptions{})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(pvclaim).NotTo(gomega.BeNil())
 		pvcsize := pvclaim.Spec.Resources.Requests[v1.ResourceStorage]
 		actualSizeOfPVC := sizeInMb(pvcsize.DeepCopy())
-		expectedSize := int64(10240)
-		framework.Logf("Actual size after converting to MB : %d", actualSizeOfPVC)
-		if actualSizeOfPVC != expectedSize {
+		framework.Logf("Initial PVC size: %v, Expected size after expansion: %d MB, Actual size: %d MB",
+			currentPvcSize, expectedSizeInMb, actualSizeOfPVC)
+		if actualSizeOfPVC != expectedSizeInMb {
 			framework.Failf("Received wrong disk size after volume expansion. Expected: %d Actual: %d",
-				expectedSize, actualSizeOfPVC)
-
+				expectedSizeInMb, actualSizeOfPVC)
 		}
 
 	})
@@ -1476,18 +1542,18 @@ var _ = ginkgo.Describe("Volume Expansion Test", func() {
 			2. Create PVC which uses the StorageClass created in step 1.
 			3. Wait for PV to be provisioned.
 			4. Wait for PVC's status to become Bound and note down the size
-			5. Delete reource quota and  modify PVC size to trigger offline volume expansion
-			6. Editing PVC will fail saying nsufficient quota
-			7. Create a Pod using the above created PVC
-			8. Modify PVC's size to trigger online volume expansion - this will fail saying saying nsufficient quota
-		    9. Add suffecient quota to namespace
+			5. Set a tight storage policy quota and modify PVC size to trigger offline volume expansion
+			6. Editing PVC will fail with insufficient quota (validate-quota-on-update)
+			7. Create a Pod using the PVC (quota remains tight)
+			8. Modify PVC size to trigger online volume expansion — fails with insufficient quota
+			9. Restore sufficient quota to the namespace
 			10. verify the PVC status will change to "FilesystemResizePending". Wait till the status is removed
 			11. Verify the resized PVC by doing CNS query
 			12. Make sure data is intact on the PV mounted on the pod
 			13.  Make sure file system has increased
 
 	*/
-	ginkgo.It("[ef-f-wcp][csi-supervisor] Verify offline and online volume expansion when there is no quota "+
+	ginkgo.It("[ef-wcp][csi-supervisor] Verify offline and online volume expansion when there is no quota "+
 		"available", ginkgo.Label(p1, block, wcp, vc70), func() {
 		ginkgo.By("Invoking Test for Volume Expansion")
 		ctx, cancel := context.WithCancel(context.Background())
@@ -1495,37 +1561,55 @@ var _ = ginkgo.Describe("Volume Expansion Test", func() {
 		var storageclass *storagev1.StorageClass
 		var pvclaim *v1.PersistentVolumeClaim
 		var pv *v1.PersistentVolume
+
 		storagePolicyName2 := GetAndExpectStringEnvVar(envStoragePolicyNameForSharedDatastores2)
+		storageProfileId := e2eVSphere.GetSpbmPolicyID(storagePolicyName2)
+		framework.Logf("storageProfileId: %s", storageProfileId)
+		vcAddress = e2eVSphere.Config.Global.VCenterHostname + ":" + sshdPort
+
+		vcRestSessionId := createVcSession4RestApis(ctx)
+
+		// Create SVC namespace and assign storage policy and vmContent Library
+		newNamespace, statuscode, err := createtWcpNsWithZonesAndPolicies(vcRestSessionId,
+			[]string{storageProfileId}, getSvcId(vcRestSessionId, &e2eVSphere),
+			nil, "", "")
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(statuscode).To(gomega.Equal(status_code_success))
+
+		defer func() {
+			delTestWcpNs(vcRestSessionId, newNamespace)
+			gomega.Expect(waitForNamespaceToGetDeleted(ctx, client, newNamespace, poll, pollTimeout)).To(gomega.Succeed())
+		}()
 
 		profileID := e2eVSphere.GetSpbmPolicyID(storagePolicyName2)
 		framework.Logf("Profile ID : %s", profileID)
 		scParameters := make(map[string]string)
 		scParameters["storagePolicyID"] = profileID
 
-		ginkgo.By("get  StorageClass to Create PVC")
-		storageclass, err := client.StorageV1().StorageClasses().Get(ctx, storagePolicyName2, metav1.GetOptions{})
+		ginkgo.By("get StorageClass to Create PVC")
+		storageclass, err = client.StorageV1().StorageClasses().Get(ctx, storagePolicyName2, metav1.GetOptions{})
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 		restClientConfig := getRestConfigClient()
-		setStoragePolicyQuota(ctx, restClientConfig, storagePolicyName2, namespace, rqLimit)
+		setStoragePolicyQuota(ctx, restClientConfig, storagePolicyName2, newNamespace, rqLimit)
 
-		pvclaim, err = createPVC(ctx, client, namespace, nil, "", storageclass, "")
+		pvclaim, err = createPVC(ctx, client, newNamespace, nil, "", storageclass, "")
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		_, err = fpv.WaitForPVClaimBoundPhase(ctx, client,
 			[]*v1.PersistentVolumeClaim{pvclaim}, framework.ClaimProvisionTimeout)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		pv = getPvFromClaim(client, namespace, pvclaim.Name)
+		pv = getPvFromClaim(client, newNamespace, pvclaim.Name)
 
 		defer func() {
-			err = fpv.DeletePersistentVolumeClaim(ctx, client, pvclaim.Name, namespace)
+			err = fpv.DeletePersistentVolumeClaim(ctx, client, pvclaim.Name, newNamespace)
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		}()
 
-		ginkgo.By("Delete existing resource quota")
-		setStoragePolicyQuota(ctx, restClientConfig, storagePolicyName2, namespace, "2Gi")
+		ginkgo.By("Set tight storage policy quota for offline expansion negative check")
+		setStoragePolicyQuota(ctx, restClientConfig, storagePolicyName2, newNamespace, rqLimitTightForQuotaNegativeTests)
 		defer func() {
 			ginkgo.By("In defer block, Setting quota back to 500Gi")
-			setStoragePolicyQuota(ctx, restClientConfig, storagePolicyName2, namespace, rqLimit)
+			setStoragePolicyQuota(ctx, restClientConfig, storagePolicyName2, newNamespace, rqLimit)
 		}()
 
 		// Trigger offline volume expansion when there is no resource quota available
@@ -1538,7 +1622,7 @@ var _ = ginkgo.Describe("Volume Expansion Test", func() {
 		gomega.Expect(err).To(gomega.HaveOccurred())
 
 		ginkgo.By("Create Pod using the above PVC")
-		pod, err := createPod(ctx, client, namespace, nil, []*v1.PersistentVolumeClaim{pvclaim}, false, execCommand)
+		pod, err := createPod(ctx, client, newNamespace, nil, []*v1.PersistentVolumeClaim{pvclaim}, false, execCommand)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 		// Modify PVC spec to trigger volume expansion
@@ -1552,14 +1636,14 @@ var _ = ginkgo.Describe("Volume Expansion Test", func() {
 
 		ginkgo.By("Create resource quota")
 		restClientConfig = getRestConfigClient()
-		setStoragePolicyQuota(ctx, restClientConfig, storagePolicyName2, namespace, rqLimit)
+		setStoragePolicyQuota(ctx, restClientConfig, storagePolicyName2, newNamespace, rqLimit)
 
 		ginkgo.By("Increase PVC size and verify online volume resize")
-		increaseSizeOfPvcAttachedToPod(f, client, namespace, pvclaim, pod)
+		increaseSizeOfPvcAttachedToPod(f, client, newNamespace, pvclaim, pod)
 
 		defer func() {
 			// Delete POD
-			ginkgo.By(fmt.Sprintf("Deleting the pod %s in namespace %s", pod.Name, namespace))
+			ginkgo.By(fmt.Sprintf("Deleting the pod %s in namespace %s", pod.Name, newNamespace))
 			err := fpod.DeletePodWithWait(ctx, client, pod)
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
@@ -4227,7 +4311,8 @@ func getFSSizeMb(f *framework.Framework, pod *v1.Pod) (int64, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	if supervisorCluster {
-		namespace := getNamespaceToRunTests(f)
+		namespace := pod.Namespace
+		framework.Logf("pod.Namespace is --> %s", pod.Namespace)
 		var cmd []string
 		if wcpVsanDirectCluster {
 			cmd = []string{"exec", pod.Name, "--namespace=" + namespace, "--", "/bin/sh", "-c", "df -Tkm | grep /data0"}

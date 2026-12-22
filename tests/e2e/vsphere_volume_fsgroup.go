@@ -77,6 +77,12 @@ var _ = ginkgo.Describe("[ef-wcp][ef-vks] [csi-block-vanilla] [csi-file-vanilla]
 		if !(len(nodeList.Items) > 0) {
 			framework.Failf("Unable to find ready and schedulable Node")
 		}
+
+		if guestCluster {
+			svcClient, svNamespace := getSvcClientAndNamespace()
+			setResourceQuota(svcClient, svNamespace, rqLimit)
+		}
+
 	})
 	ginkgo.AfterEach(func() {
 		if supervisorCluster {
@@ -84,13 +90,14 @@ var _ = ginkgo.Describe("[ef-wcp][ef-vks] [csi-block-vanilla] [csi-file-vanilla]
 		}
 		if guestCluster {
 			svcClient, svNamespace := getSvcClientAndNamespace()
+			setResourceQuota(svcClient, svNamespace, rqLimit)
 			dumpSvcNsEventsOnTestFailure(svcClient, svNamespace)
 		}
 	})
 
 	// Test for Pod creation works when SecurityContext has FSGroup
 	ginkgo.It("[cf-vanilla-file][pq-n1-vanilla-file][pq-n2-vanilla-file][cf-vanilla-block][pq-n1-vanilla-block]"+
-		"[pq-n2-vanilla-block]  Verify Pod Creation works when SecurityContext has "+
+		"[pq-n2-vanilla-block][vks-exp-nonprod] Verify Pod Creation works when SecurityContext has "+
 		"FSGroup", ginkgo.Label(p0, vanilla, block, file, wcp, tkg, core, vc70), func() {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()

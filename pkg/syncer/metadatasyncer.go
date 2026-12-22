@@ -56,6 +56,7 @@ import (
 	cnsoperatorv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	storagepolicyv1alpha2 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/storagepolicy/v1alpha2"
 	sqperiodicsyncv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/storagequotaperiodicsync/v1alpha1"
+	fvsapis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/filevolume"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/migration"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/node"
 	volumes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
@@ -108,9 +109,6 @@ var (
 	// during syncer restarts when existing CRs trigger AddFunc events. int32 is used to avoid
 	// race conditions by enabling atomic operation to set the value to 1 when the informer cache is synced.
 	cnsvolumeoperationrequestInitialSyncComplete int32
-
-	//IsMigrationEnabled is true when in-tree to CSI Migration FSS is enabled for the driver, false otherwise.
-	IsMigrationEnabled bool
 	// nodeMgr stores the manager to interact with nodeVMs.
 	nodeMgr node.Manager
 	// IsPodVMOnStretchSupervisorFSSEnabled is true when PodVMOnStretchedSupervisor FSS is enabled.
@@ -133,6 +131,15 @@ var (
 	// IsWorkloadDomainIsolationSupported is true when Workload_Domain_Isolation_Supported FSS is enabled.
 	IsWorkloadDomainIsolationSupported bool
 
+	// IsVsanFileVolumeServiceEnabled is the effective vSAN File Volume / FVS gate for this
+	// syncer process (exactly one cluster flavor applies):
+	//   - Supervisor (workload): set from common.VsanFileVolumeService (supports_vsan_fileservice).
+	//   - Guest: set to true only when both PVCSI internal FSS and supervisor capability
+	//     are enabled: IsPVCSIFSSEnabled(VsanFileVolumeServiceSupportFSS) &&
+	//     IsFSSEnabled(VsanFileVolumeServiceSupportFSS) (same keys as before).
+	// When true, metadata syncer / full-sync skip FVS-backed volume CNS / CnsVolumeMetadata paths.
+	IsVsanFileVolumeServiceEnabled bool
+
 	// PeriodicSyncIntervalInMin the time interval to run sync for
 	PeriodicSyncIntervalInMin time.Duration
 )
@@ -144,6 +151,7 @@ const (
 	SnapQuotaExtensionServiceName        = "snapshot.cns.vsphere.vmware.com"
 	VMExtensionServiceName               = "vmware-system-vmop-webhook-service"
 	VMSnapshotExtensionServiceName       = "snapshot-vmware-system-vmop-webhook-service"
+	PodVMQuotaExtensionServiceName       = "podvm.cns.vsphere.vmware.com"
 	scParamStoragePolicyID               = "storagePolicyID"
 	StorageQuotaPeriodicSyncInstanceName = "storage-quota-periodic-sync"
 	FileVolumePrefix                     = "file:"
@@ -239,9 +247,6 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 	MetadataSyncer = metadataSyncer
 	metadataSyncer.configInfo = configInfo
 
-	if clusterFlavor == cnstypes.CnsClusterFlavorVanilla {
-		IsMigrationEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.CSIMigration)
-	}
 	isStorageQuotaM2FSSEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.StorageQuotaM2)
 	// Create the kubernetes client from config.
 	k8sClient, err := k8s.NewClient(ctx)
@@ -365,6 +370,35 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx,
 				clusterFlavor, common.SharedDiskFss, "", "")
 		}
+		IsVsanFileVolumeServiceEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
+			common.VsanFileVolumeService)
+		if !IsVsanFileVolumeServiceEnabled {
+			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, clusterFlavor,
+				common.VsanFileVolumeService, "", "")
+		}
+		if !commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.SupportsExposingStoragePolicyAttributes) {
+			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, clusterFlavor,
+				common.SupportsExposingStoragePolicyAttributes, "", "")
+		}
+		if !commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.SupportsPerNamespaceNetworkProviders) {
+			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, clusterFlavor,
+				common.SupportsPerNamespaceNetworkProviders, "", "")
+		}
+		if IsVsanFileVolumeServiceEnabled {
+			fvsScheme := runtime.NewScheme()
+			if err = fvsapis.AddToScheme(fvsScheme); err != nil {
+				return logger.LogNewErrorf(log, "failed to add FileVolume API types to scheme: %v", err)
+			}
+			restConfig, cfgErr := config.GetConfig()
+			if cfgErr != nil {
+				return logger.LogNewErrorf(log, "failed to get Kubernetes config for FileVolume client: %v", cfgErr)
+			}
+			metadataSyncer.fileVolumeClient, err = client.New(restConfig, client.Options{Scheme: fvsScheme})
+			if err != nil {
+				return logger.LogNewErrorf(log, "failed to create FileVolume client: %v", err)
+			}
+			log.Info("Initialized FileVolume client for volume health")
+		}
 	}
 
 	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorGuest {
@@ -388,6 +422,16 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 		if linkedClonePVCSIFSS && !linkedCloneCapability {
 			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx,
 				clusterFlavor, common.LinkedCloneSupport,
+				metadataSyncer.configInfo.Cfg.GC.Port, metadataSyncer.configInfo.Cfg.GC.Endpoint)
+		}
+		vsanFilePVCSIFSS := commonco.ContainerOrchestratorUtility.IsPVCSIFSSEnabled(
+			ctx, common.VsanFileVolumeServiceSupportFSS)
+		vsanFileServiceEnabled := commonco.ContainerOrchestratorUtility.IsFSSEnabled(
+			ctx, common.VsanFileVolumeServiceSupportFSS)
+		IsVsanFileVolumeServiceEnabled = vsanFilePVCSIFSS && vsanFileServiceEnabled
+		if vsanFilePVCSIFSS && !vsanFileServiceEnabled {
+			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx,
+				clusterFlavor, common.VsanFileVolumeService,
 				metadataSyncer.configInfo.Cfg.GC.Port, metadataSyncer.configInfo.Cfg.GC.Endpoint)
 		}
 	}
@@ -438,7 +482,8 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 		volumeOperationsLock[metadataSyncer.host] = &sync.Mutex{}
 
 		volumeManager, err := volumes.GetManager(ctx, vCenter,
-			nil, false, false, false, metadataSyncer.clusterFlavor)
+			nil, false, false, false,
+			metadataSyncer.clusterFlavor, configInfo.Cfg.Global.SupervisorID, configInfo.Cfg.Global.ClusterDistribution)
 		if err != nil {
 			return logger.LogNewErrorf(log, "failed to create an instance of volume manager. err=%v", err)
 		}
@@ -509,7 +554,8 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 			}
 			volumeManager, err := volumes.GetManager(ctx, vCenter,
 				nil, false, true,
-				multivCenterTopologyDeployment, metadataSyncer.clusterFlavor)
+				multivCenterTopologyDeployment, metadataSyncer.clusterFlavor, configInfo.Cfg.Global.ClusterID,
+				configInfo.Cfg.Global.ClusterDistribution)
 			if err != nil {
 				return logger.LogNewErrorf(log, "failed to create an instance of volume manager. err=%v", err)
 			}
@@ -765,12 +811,7 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 						}
 
 						log.Debugf("Starting full sync for Multi VC setup with %d VCs", len(vcconfigs))
-
-						isTopologyAwareFileVolumeEnabled := commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
-							common.TopologyAwareFileVolume)
-						if isTopologyAwareFileVolumeEnabled {
-							createMissingFileVolumeInfoCrs(ctx, metadataSyncer)
-						}
+						createMissingFileVolumeInfoCrs(ctx, metadataSyncer)
 
 						var csiFulSyncWg sync.WaitGroup
 						for _, vc := range vcconfigs {
@@ -1117,23 +1158,24 @@ func syncStorageQuotaReserved(ctx context.Context,
 		totalStoragePolicyReserved = make(map[string]*resource.Quantity)
 		hasValidData = false
 		log.Debugf("syncStorageQuotaReserved: processing storage quota sync for namespace %q", ns)
-		// calculate VM service's storagepolicyusage reserved values for given namespace
-		spuVmServiceReserved, err := calculateVMServiceStoragePolicyUsageReservedForNamespace(ctx,
+		// calculate extension resource's storagepolicyusage reserved values for given namespace
+		// (includes VM, VM Snapshot, PodVM etc. extension resources)
+		spuExtensionReserved, err := calculateExtensionResourceSPUReservedForNamespace(ctx,
 			cnsOperatorClient, ns)
 		if err != nil {
-			log.Errorf("syncStorageQuotaReserved: error while calculating expected VmService StoragePolicyUsage"+
-				" reserved value, Error: %v", err)
+			log.Errorf("syncStorageQuotaReserved: error while calculating expected extension "+
+				"StoragePolicyUsage reserved value, Error: %v", err)
 			continue
 		}
-		if spuVmServiceReserved != nil {
-			if !validateReservedValues(spuVmServiceReserved) {
-				log.Errorf("syncStorageQuotaReserved: error while calculating expected VmService StoragePolicyUsage"+
-					" reserved value for namespace %s, Error: %v", ns,
+		if spuExtensionReserved != nil {
+			if !validateReservedValues(spuExtensionReserved) {
+				log.Errorf("syncStorageQuotaReserved: error while calculating expected extension "+
+					"StoragePolicyUsage reserved value for namespace %s, Error: %v", ns,
 					errors.New("expected reserved is negative value"))
 				continue
 			}
 			hasValidData = true
-			totalStoragePolicyReserved = mergeStoragePolicyReserved(spuVmServiceReserved, totalStoragePolicyReserved)
+			totalStoragePolicyReserved = mergeStoragePolicyReserved(spuExtensionReserved, totalStoragePolicyReserved)
 		}
 
 		// calculate pending and under expansion PVC's reserved values for given namespace
@@ -1224,13 +1266,13 @@ func mergeStoragePolicyReserved(storagePolicyReserved,
 	return totalStoragepolicyReserved
 }
 
-// calculateVMServiceStoragePolicyUsageReservedForNamespace calculate the expected
-// reserved for StoragePolicyUsage for VMService
-func calculateVMServiceStoragePolicyUsageReservedForNamespace(ctx context.Context, cnsOperatorClient client.Client,
-	namespace string) (map[string]*resource.Quantity, error) {
+// calculateExtensionResourceSPUReservedForNamespace computes the expected reserved
+// values for StoragePolicyUsage (SPU) for extension-managed resources (VM, VM Snapshot, PodVM etc.)
+func calculateExtensionResourceSPUReservedForNamespace(ctx context.Context,
+	cnsOperatorClient client.Client, namespace string) (map[string]*resource.Quantity, error) {
 	log := logger.GetLogger(ctx)
-	log.Debugf("calculateVMServiceStoragePolicyUsageReservedForNamespace: Fetching StoragePolicyUsage for namespace %q",
-		namespace)
+	log.Debugf("calculateExtensionResourceSPUReservedForNamespace: Fetching "+
+		"StoragePolicyUsage for namespace %q", namespace)
 	supList := &storagepolicyv1alpha2.StoragePolicyUsageList{}
 	err := cnsOperatorClient.List(ctx, supList, &client.ListOptions{Namespace: namespace})
 	if err != nil {
@@ -1239,20 +1281,22 @@ func calculateVMServiceStoragePolicyUsageReservedForNamespace(ctx context.Contex
 	storagePolicyToReservedMap := make(map[string]*resource.Quantity)
 	for _, storagePolicyUsage := range supList.Items {
 		if storagePolicyUsage.Spec.ResourceExtensionName == VMExtensionServiceName ||
-			storagePolicyUsage.Spec.ResourceExtensionName == VMSnapshotExtensionServiceName {
-			log.Debugf("calculateVMServiceStoragePolicyUsageReservedForNamespace: Processing StoragePolicyUsage"+
-				" Name: %q, Namespace: %q", storagePolicyUsage.Name, storagePolicyUsage.Namespace)
+			storagePolicyUsage.Spec.ResourceExtensionName == VMSnapshotExtensionServiceName ||
+			storagePolicyUsage.Spec.ResourceExtensionName == PodVMQuotaExtensionServiceName {
+			log.Debugf("calculateExtensionResourceSPUReservedForNamespace: Processing "+
+				"StoragePolicyUsage Name: %q, Namespace: %q", storagePolicyUsage.Name,
+				storagePolicyUsage.Namespace)
 			if storagePolicyUsage.DeletionTimestamp != nil {
-				log.Debugf("calculateVMServiceStoragePolicyUsageReservedForNamespace:"+
+				log.Debugf("calculateExtensionResourceSPUReservedForNamespace:"+
 					" StoragePolicyUsage is marked for deletion, ignoring Name: %q, Namespace: %q",
 					storagePolicyUsage.Name, storagePolicyUsage.Namespace)
 				continue
 			}
 			if storagePolicyUsage.Status.ResourceTypeLevelQuotaUsage == nil ||
 				storagePolicyUsage.Status.ResourceTypeLevelQuotaUsage.Reserved == nil {
-				log.Debugf("calculateVMServiceStoragePolicyUsageReservedForNamespace: StoragePolicyUsage"+
-					" status not populated, continue processing other PVCs Name: %q, Namespace: %q",
-					storagePolicyUsage.Name, storagePolicyUsage.Namespace)
+				log.Debugf("calculateExtensionResourceSPUReservedForNamespace: "+
+					"StoragePolicyUsage status not populated, continue processing other resources "+
+					"Name: %q, Namespace: %q", storagePolicyUsage.Name, storagePolicyUsage.Namespace)
 				continue
 			}
 			if storagePolicyToReservedMap[storagePolicyUsage.Spec.StoragePolicyId] == nil {
@@ -2090,17 +2134,32 @@ func cnsvolumeoperationrequestCRUpdated(oldObj interface{}, newObj interface{}) 
 				latestOps := newcnsvolumeoperationrequestObj.Status.LatestOperationDetails
 				latestOp := latestOps[len(latestOps)-1]
 				if latestOp.TaskStatus == cnsvolumeoperationrequest.TaskInvocationStatusSuccess {
-					log.Debugf("Latest task %s in %s instance %s succeeded. Incrementing \"used\" "+
-						"field in storagepolicyusage CR", latestOp.TaskID,
-						cnsvolumeoperationrequest.CRDSingular, newcnsvolumeoperationrequestObj.Name)
-					log.Infof("Increase the used value in storagePolicyUsage CR %s by %s "+
-						" since the operation was successful CnsVolumeOperationRequest: %s",
-						storagePolicyUsageCR.Name,
-						oldcnsvolumeoperationrequestObj.Status.StorageQuotaDetails.Reserved.String(),
-						cnsVolumeOperationRequestName)
-					patchedStoragePolicyUsageCR.Status.ResourceTypeLevelQuotaUsage.Used.Add(
-						*oldcnsvolumeoperationrequestObj.Status.StorageQuotaDetails.Reserved)
-					increaseUsed = true
+					// Idempotency guard: skip the "used" bump if a prior Success entry already
+					// exists in this CR's LatestOperationDetails. A single CR represents one
+					// logical create for one volume; multiple Success entries can only arise
+					// from retry paths (e.g. after CnsVolumeAlreadyExistsFault) that should
+					// not double-count storage usage.
+					if hasPriorSuccessForVolume(latestOps, latestOp.TaskID) {
+						log.Infof("cnsvolumeoperationrequestCRUpdated: skip incrementing "+
+							"\"used\" for storagepolicyusage CR %s: a prior successful "+
+							"task already accounted for volume %q in "+
+							"CnsVolumeOperationRequest: %s (latest taskID: %s)",
+							storagePolicyUsageCR.Name,
+							newcnsvolumeoperationrequestObj.Status.VolumeID,
+							cnsVolumeOperationRequestName, latestOp.TaskID)
+					} else {
+						log.Debugf("Latest task %s in %s instance %s succeeded. Incrementing \"used\" "+
+							"field in storagepolicyusage CR", latestOp.TaskID,
+							cnsvolumeoperationrequest.CRDSingular, newcnsvolumeoperationrequestObj.Name)
+						log.Infof("Increase the used value in storagePolicyUsage CR %s by %s "+
+							" since the operation was successful CnsVolumeOperationRequest: %s",
+							storagePolicyUsageCR.Name,
+							oldcnsvolumeoperationrequestObj.Status.StorageQuotaDetails.Reserved.String(),
+							cnsVolumeOperationRequestName)
+						patchedStoragePolicyUsageCR.Status.ResourceTypeLevelQuotaUsage.Used.Add(
+							*oldcnsvolumeoperationrequestObj.Status.StorageQuotaDetails.Reserved)
+						increaseUsed = true
+					}
 				}
 			} else {
 				log.Debug("skip increase `used` capacity, for snapshot operation cnsvolumeinfo informer will increase it")
@@ -2126,6 +2185,26 @@ func cnsvolumeoperationrequestCRUpdated(oldObj interface{}, newObj interface{}) 
 			}
 		}
 	}
+}
+
+// hasPriorSuccessForVolume returns true if latestOps contains a successful
+// task entry other than the one identified by currentTaskID. This guards
+// against double-counting StoragePolicyUsage.used when a retry path (e.g.
+// after CnsVolumeAlreadyExistsFault) causes multiple Success entries to
+// accumulate in a single CnsVolumeOperationRequest CR for the same volume.
+func hasPriorSuccessForVolume(
+	latestOps []cnsvolumeoperationrequestv1alpha1.OperationDetails,
+	currentTaskID string,
+) bool {
+	for i := range latestOps {
+		if latestOps[i].TaskID == currentTaskID {
+			continue
+		}
+		if latestOps[i].TaskStatus == cnsvolumeoperationrequest.TaskInvocationStatusSuccess {
+			return true
+		}
+	}
+	return false
 }
 
 // checkOperationRequestCRForSnapshot will verify if the cnsvolumeopeationrequest CR event is generated
@@ -2357,8 +2436,7 @@ func ReloadConfiguration(metadataSyncer *metadataSyncInformer, reconnectToVCFrom
 	log.Info("Reloading Configuration")
 	var cfg *cnsconfig.Config
 	var err error
-	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla &&
-		commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.CSIInternalGeneratedClusterID) {
+	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla {
 		cfg, err = getConfig(ctx)
 	} else {
 		cfg, err = cnsconfig.GetConfig(ctx)
@@ -2475,7 +2553,7 @@ func ReloadConfiguration(metadataSyncer *metadataSyncInformer, reconnectToVCFrom
 				return logger.LogNewErrorf(log, "failed to reset volume manager. err=%v", err)
 			}
 			volumeManager, err := volumes.GetManager(ctx, vcenter, nil, false, false, false,
-				metadataSyncer.clusterFlavor)
+				metadataSyncer.clusterFlavor, cfg.Global.SupervisorID, cfg.Global.ClusterDistribution)
 			if err != nil {
 				return logger.LogNewErrorf(log, "failed to create an instance of volume manager. err=%v", err)
 			}
@@ -2538,7 +2616,7 @@ func pvcUpdated(oldObj, newObj interface{}, metadataSyncer *metadataSyncInformer
 
 	// Verify if csi migration is ON and check if there is any label update or
 	// migrated-to annotation was received for the PVC.
-	if IsMigrationEnabled && pv.Spec.VsphereVolume != nil {
+	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && pv.Spec.VsphereVolume != nil {
 		// If it is a multi VC setup, then skip this volume as we do not support vSphere to CSI migrated volumes
 		// on a multi VC deployment.
 		if len(metadataSyncer.configInfo.Cfg.VirtualCenter) > 1 {
@@ -2576,11 +2654,6 @@ func pvcUpdated(oldObj, newObj interface{}, metadataSyncer *metadataSyncInformer
 			}
 		}
 	} else {
-		if pv.Spec.VsphereVolume != nil {
-			// Volume is in-tree VCP volume.
-			log.Warnf("PVCUpdated: %q feature state is disabled. Skipping the PVC update", common.CSIMigration)
-			return
-		}
 		// Verify if pv is vsphere csi volume.
 		if pv.Spec.CSI == nil || pv.Spec.CSI.Driver != csitypes.Name {
 			log.Debugf("PVCUpdated: Not a vSphere CSI Volume")
@@ -2594,9 +2667,19 @@ func pvcUpdated(oldObj, newObj interface{}, metadataSyncer *metadataSyncInformer
 	}
 
 	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorGuest {
+		if shouldSkipFVSMetadataPushGuest(newPvc, pv) {
+			log.Infof("PVCUpdated: Skipping CnsVolumeMetadata push for FVS-backed PVC %q in namespace %q",
+				newPvc.Name, newPvc.Namespace)
+			return
+		}
 		// Invoke volume updated method for pvCSI.
 		pvcsiVolumeUpdated(ctx, newPvc, pv.Spec.CSI.VolumeHandle, metadataSyncer)
 	} else {
+		if shouldSkipFVSMetadataPushSupervisor(pv) {
+			log.Infof("PVCUpdated: Skipping CNS metadata push for FVS-backed PVC %q in namespace %q (volumeHandle=%q)",
+				newPvc.Name, newPvc.Namespace, pv.Spec.CSI.VolumeHandle)
+			return
+		}
 		csiPVCUpdated(ctx, newPvc, pv, metadataSyncer)
 	}
 }
@@ -2622,7 +2705,7 @@ func pvcDeleted(obj interface{}, metadataSyncer *metadataSyncInformer) {
 		return
 	}
 
-	if IsMigrationEnabled && pv.Spec.VsphereVolume != nil {
+	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && pv.Spec.VsphereVolume != nil {
 		// If it is a multi VC setup, then skip this volume as we do not support vSphere to CSI migrated volumes
 		// on a multi VC deployment.
 		if len(metadataSyncer.configInfo.Cfg.VirtualCenter) > 1 {
@@ -2640,11 +2723,6 @@ func pvcDeleted(obj interface{}, metadataSyncer *metadataSyncInformer) {
 			}
 		}
 	} else {
-		if pv.Spec.VsphereVolume != nil {
-			// Volume is in-tree VCP volume.
-			log.Warnf("PVCDeleted: %q feature state is disabled. Skipping the PVC delete", common.CSIMigration)
-			return
-		}
 		// Verify if pv is vSphere csi volume.
 		if pv.Spec.CSI == nil || pv.Spec.CSI.Driver != csitypes.Name {
 			log.Debugf("PVCDeleted: Not a vSphere CSI Volume")
@@ -2652,9 +2730,19 @@ func pvcDeleted(obj interface{}, metadataSyncer *metadataSyncInformer) {
 		}
 	}
 	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorGuest {
+		if shouldSkipFVSMetadataPushGuest(pvc, pv) {
+			log.Infof("PVCDeleted: Skipping CnsVolumeMetadata delete for FVS-backed PVC %q in namespace %q",
+				pvc.Name, pvc.Namespace)
+			return
+		}
 		// Invoke volume deleted method for pvCSI.
 		pvcsiVolumeDeleted(ctx, string(pvc.GetUID()), metadataSyncer, pv)
 	} else {
+		if shouldSkipFVSMetadataPushSupervisor(pv) {
+			log.Infof("PVCDeleted: Skipping CNS metadata delete for FVS-backed PVC %q in namespace %q (volumeHandle=%q)",
+				pvc.Name, pvc.Namespace, pv.Spec.CSI.VolumeHandle)
+			return
+		}
 		csiPVCDeleted(ctx, pvc, pv, metadataSyncer)
 	}
 }
@@ -2718,7 +2806,7 @@ func pvUpdated(oldObj, newObj interface{}, metadataSyncer *metadataSyncInformer)
 			newPv.Name, newPv.Status.Phase)
 		return
 	}
-	if IsMigrationEnabled && newPv.Spec.VsphereVolume != nil {
+	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && newPv.Spec.VsphereVolume != nil {
 
 		// If it is a multi VC setup, then skip this volume as we do not support vSphere to CSI migrated volumes
 		// on a multi VC deployment.
@@ -2753,11 +2841,6 @@ func pvUpdated(oldObj, newObj interface{}, metadataSyncer *metadataSyncInformer)
 			}
 		}
 	} else {
-		if newPv.Spec.VsphereVolume != nil {
-			// Volume is in-tree VCP volume.
-			log.Warnf("PVUpdated: %q feature state is disabled. Skipping the PV update", common.CSIMigration)
-			return
-		}
 		// Verify if pv is a vSphere csi volume.
 		if newPv.Spec.CSI == nil || newPv.Spec.CSI.Driver != csitypes.Name {
 			log.Debugf("PVUpdated: PV is not a vSphere CSI Volume: %+v", newPv)
@@ -2780,9 +2863,19 @@ func pvUpdated(oldObj, newObj interface{}, metadataSyncer *metadataSyncInformer)
 		return
 	}
 	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorGuest {
+		if shouldSkipFVSMetadataPushGuest(nil, newPv) {
+			log.Infof("PVUpdated: Skipping CnsVolumeMetadata push for FVS-backed PV %q (storageClass=%q)",
+				newPv.Name, newPv.Spec.StorageClassName)
+			return
+		}
 		// Invoke volume updated method for pvCSI.
 		pvcsiVolumeUpdated(ctx, newPv, newPv.Spec.CSI.VolumeHandle, metadataSyncer)
 	} else {
+		if shouldSkipFVSMetadataPushSupervisor(newPv) {
+			log.Infof("PVUpdated: Skipping CNS metadata push for FVS-backed PV %q (volumeHandle=%q)",
+				newPv.Name, newPv.Spec.CSI.VolumeHandle)
+			return
+		}
 		csiPVUpdated(ctx, newPv, oldPv, metadataSyncer)
 	}
 }
@@ -2798,7 +2891,7 @@ func pvDeleted(obj interface{}, metadataSyncer *metadataSyncInformer) {
 	}
 	log.Debugf("PVDeleted: PV: %+v", pv)
 
-	if IsMigrationEnabled && pv.Spec.VsphereVolume != nil {
+	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && pv.Spec.VsphereVolume != nil {
 
 		// If it is a multi VC setup, then skip this volume as we do not support vSphere to CSI migrated volumes
 		// on a multi VC deployment.
@@ -2814,11 +2907,6 @@ func pvDeleted(obj interface{}, metadataSyncer *metadataSyncInformer) {
 			return
 		}
 	} else {
-		if pv.Spec.VsphereVolume != nil {
-			// Volume is in-tree VCP volume.
-			log.Warnf("PVDeleted: %q feature state is disabled. Skipping the PVC update", common.CSIMigration)
-			return
-		}
 		// Verify if pv is a vSphere csi volume.
 		if pv.Spec.CSI == nil || pv.Spec.CSI.Driver != csitypes.Name {
 			log.Debugf("PVDeleted: Not a vSphere CSI Volume. PV: %+v", pv)
@@ -2826,9 +2914,19 @@ func pvDeleted(obj interface{}, metadataSyncer *metadataSyncInformer) {
 		}
 	}
 	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorGuest {
+		if shouldSkipFVSMetadataPushGuest(nil, pv) {
+			log.Infof("PVDeleted: Skipping CnsVolumeMetadata delete for FVS-backed PV %q (storageClass=%q)",
+				pv.Name, pv.Spec.StorageClassName)
+			return
+		}
 		// Invoke volume deleted method for pvCSI.
 		pvcsiVolumeDeleted(ctx, string(pv.GetUID()), metadataSyncer, pv)
 	} else {
+		if shouldSkipFVSMetadataPushSupervisor(pv) {
+			log.Infof("PVDeleted: Skipping CNS metadata delete for FVS-backed PV %q (volumeHandle=%q)",
+				pv.Name, pv.Spec.CSI.VolumeHandle)
+			return
+		}
 		csiPVDeleted(ctx, pv, metadataSyncer)
 	}
 }
@@ -2837,7 +2935,7 @@ func pvDeleted(obj interface{}, metadataSyncer *metadataSyncInformer) {
 // NOTE: This functionality will be skipped if it is called in a multi-VC environment.
 func podAdded(obj interface{}, metadataSyncer *metadataSyncInformer) {
 	ctx, log := logger.GetNewContextWithLogger()
-	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && IsMigrationEnabled {
+	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla {
 		// Get pod object.
 		pod, ok := obj.(*v1.Pod)
 		if pod == nil || !ok {
@@ -2967,7 +3065,7 @@ func csiPVCUpdated(ctx context.Context, pvc *v1.PersistentVolumeClaim,
 		vcHost       string
 		cnsVolumeMgr volumes.Manager
 	)
-	if IsMigrationEnabled && pv.Spec.VsphereVolume != nil {
+	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && pv.Spec.VsphereVolume != nil {
 		// In case if feature state switch is enabled after syncer is deployed,
 		// we need to initialize the volumeMigrationService.
 		if err = initVolumeMigrationService(ctx, metadataSyncer); err != nil {
@@ -3090,7 +3188,7 @@ func csiPVCDeleted(ctx context.Context, pvc *v1.PersistentVolumeClaim,
 
 	var volumeHandle string
 	var err error
-	if IsMigrationEnabled && pv.Spec.VsphereVolume != nil {
+	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && pv.Spec.VsphereVolume != nil {
 		// In case if feature state switch is enabled after syncer is deployed,
 		// we need to initialize the volumeMigrationService.
 		if err = initVolumeMigrationService(ctx, metadataSyncer); err != nil {
@@ -3153,14 +3251,13 @@ func csiPVUpdated(ctx context.Context, newPv *v1.PersistentVolume, oldPv *v1.Per
 		string(cnstypes.CnsKubernetesEntityTypePV), "", clusterIDforVolumeMetadata, nil)
 	metadataList = append(metadataList, cnstypes.BaseCnsEntityMetadata(pvMetadata))
 	var (
-		volumeHandle                     string
-		err                              error
-		containerCluster                 cnstypes.CnsContainerCluster
-		cnsVolumeMgr                     volumes.Manager
-		vcHost                           string
-		isTopologyAwareFileVolumeEnabled bool
+		volumeHandle     string
+		err              error
+		containerCluster cnstypes.CnsContainerCluster
+		cnsVolumeMgr     volumes.Manager
+		vcHost           string
 	)
-	if IsMigrationEnabled && newPv.Spec.VsphereVolume != nil {
+	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && newPv.Spec.VsphereVolume != nil {
 		// In case if feature state switch is enabled after syncer is deployed,
 		// we need to initialize the volumeMigrationService.
 		if err = initVolumeMigrationService(ctx, metadataSyncer); err != nil {
@@ -3192,26 +3289,12 @@ func csiPVUpdated(ctx context.Context, newPv *v1.PersistentVolume, oldPv *v1.Per
 		_, isdynamicCSIPV = newPv.Spec.CSI.VolumeAttributes[attribCSIProvisionerID]
 	}
 
-	isTopologyAwareFileVolumeEnabled = metadataSyncer.coCommonInterface.IsFSSEnabled(ctx,
-		common.TopologyAwareFileVolume)
-
 	if oldPv.Status.Phase == v1.VolumePending &&
 		(newPv.Status.Phase == v1.VolumeAvailable || newPv.Status.Phase == v1.VolumeBound) &&
 		!isdynamicCSIPV && newPv.Spec.CSI != nil {
 		// Static PV is Created.
 		var volumeType string
 		if IsFileVolume(oldPv) {
-
-			if len(metadataSyncer.configInfo.Cfg.VirtualCenter) > 1 {
-				// If it is a multi VC setup, then skip this volume as we do not support file share volumes
-				// on a multi VC deployment if TopologyAwareFileVolume FSS is not enabled.
-				if !isTopologyAwareFileVolumeEnabled {
-					log.Infof("PVUpdated: %q is a vSphere volume claim in namespace %q."+
-						"File share volumes are not supported in a multi VC setup."+
-						"Skipping PV update.", newPv.Name, newPv.Namespace)
-					return
-				}
-			}
 			volumeType = common.FileVolumeType
 		} else {
 			volumeType = common.BlockVolumeType
@@ -3234,14 +3317,6 @@ func csiPVUpdated(ctx context.Context, newPv *v1.PersistentVolume, oldPv *v1.Per
 					return
 				}
 			} else {
-				// File Volume in Multi VC
-				if !isTopologyAwareFileVolumeEnabled {
-					log.Infof("PVUpdated: %q is a vSphere volume claim in namespace %q."+
-						"File share volumes are not supported in a multi VC setup as TopologyAwareFileVolume FSS is disabled."+
-						"Skipping PV update.", newPv.Name, newPv.Namespace)
-					return
-				}
-
 				// If VolumeID to VC mappping is found, volume is already created.
 				// PV metadata needs to be updated
 				vcHost, cnsVolumeMgr, err = getVcHostAndVolumeManagerForVolumeID(ctx, metadataSyncer, volumeHandle)
@@ -3436,18 +3511,6 @@ func csiPVDeleted(ctx context.Context, pv *v1.PersistentVolume, metadataSyncer *
 	}
 
 	if IsFileVolume(pv) {
-		// If PV is file share volume.
-
-		// If TopologyAwareFileVolume FSS is false and it is a multi VC setup, then skip this volume
-		if len(metadataSyncer.configInfo.Cfg.VirtualCenter) > 1 &&
-			!metadataSyncer.coCommonInterface.IsFSSEnabled(ctx,
-				common.TopologyAwareFileVolume) {
-			log.Debugf("PVDeleted: %q is a vSphere volume claim in namespace %q."+
-				"File share volumes are not supported in a multi VC setup."+
-				"Skipping deletion of PV metadata.", pv.Name, pv.Namespace)
-			return
-		}
-
 		vcHost, cnsVolumeMgr, err := getVcHostAndVolumeManagerForVolumeID(ctx, metadataSyncer, pv.Spec.CSI.VolumeHandle)
 		if err != nil {
 			log.Errorf("PVDeleted: Failed to get VC host and volume manager for single VC setup. "+
@@ -3521,8 +3584,7 @@ func csiPVDeleted(ctx context.Context, pv *v1.PersistentVolume, metadataSyncer *
 			cnsVolumeMgr volumes.Manager
 		)
 
-		// Fetch FSS value for CSI migration once.
-		if IsMigrationEnabled && pv.Spec.VsphereVolume != nil {
+		if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && pv.Spec.VsphereVolume != nil {
 			// In case if feature state switch is enabled after syncer is deployed,
 			// we need to initialize the volumeMigrationService.
 			if err = initVolumeMigrationService(ctx, metadataSyncer); err != nil {
@@ -3556,7 +3618,7 @@ func csiPVDeleted(ctx context.Context, pv *v1.PersistentVolume, metadataSyncer *
 		if _, err := cnsVolumeMgr.DeleteVolume(ctx, volumeHandle, false); err != nil {
 			log.Errorf("PVDeleted: Failed to delete disk %s with error %+v", volumeHandle, err)
 		}
-		if IsMigrationEnabled && pv.Spec.VsphereVolume != nil {
+		if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && pv.Spec.VsphereVolume != nil {
 			// Delete the cnsvspherevolumemigration crd instance when PV is deleted.
 			err = volumeMigrationService.DeleteVolumeInfo(ctx, volumeHandle)
 			if err != nil {
@@ -3600,6 +3662,13 @@ func csiUpdatePod(ctx context.Context, pod *v1.Pod, metadataSyncer *metadataSync
 		if volume.PersistentVolumeClaim != nil {
 			valid, pv, pvc := IsValidVolume(ctx, volume, pod, metadataSyncer)
 			if valid {
+				// Skip FVS-backed file volumes: CNS does not own these volumes so we should not
+				// push pod metadata updates for them.
+				if shouldSkipFVSMetadataPushSupervisor(pv) {
+					log.Infof("PodUpdated: skipping pod metadata push for FVS-backed PVC %q in namespace %q "+
+						"on pod %q (volumeHandle=%q)", pvc.Name, pvc.Namespace, pod.Name, pv.Spec.CSI.VolumeHandle)
+					continue
+				}
 				if !deleteFlag {
 					// We need to update metadata for pods having corresponding PVC
 					// as an entity reference.
@@ -3617,7 +3686,7 @@ func csiUpdatePod(ctx context.Context, pod *v1.Pod, metadataSyncer *metadataSync
 						clusterIDforVolumeMetadata, nil)
 				}
 				metadataList = append(metadataList, cnstypes.BaseCnsEntityMetadata(podMetadata))
-				if IsMigrationEnabled && pv.Spec.VsphereVolume != nil {
+				if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && pv.Spec.VsphereVolume != nil {
 					// In case if feature state switch is enabled after syncer is
 					// deployed, we need to initialize the volumeMigrationService.
 					if err = initVolumeMigrationService(ctx, metadataSyncer); err != nil {
@@ -3646,7 +3715,7 @@ func csiUpdatePod(ctx context.Context, pod *v1.Pod, metadataSyncer *metadataSync
 			}
 		} else {
 			// Inline migrated volumes with no PVC.
-			if IsMigrationEnabled {
+			if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla {
 				if volume.VsphereVolume != nil {
 					// No entity reference is supplied for inline volumes.
 					podMetadata = cnsvsphere.GetCnsKubernetesEntityMetaData(pod.Name, nil, deleteFlag,

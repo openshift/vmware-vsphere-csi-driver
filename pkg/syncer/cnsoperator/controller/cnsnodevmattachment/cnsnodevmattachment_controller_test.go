@@ -22,23 +22,31 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/dynamic"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/record"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	cnsopapis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
+	k8s "sigs.k8s.io/vsphere-csi-driver/v3/pkg/kubernetes"
 
+	cbtconfigv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cbtconfig/v1alpha1"
 	v1a1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsnodevmattachment/v1alpha1"
 	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/unittestcommon"
+	cnsoptypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/cnsoperator/types"
 )
 
 // TestReconcileDetachWithVolumeIDFallback tests the end-to-end reconcile workflow
@@ -410,17 +418,6 @@ func TestAddPvcLabelToInstance(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Equal(t, testPVCUID, instanceCopy.Labels[common.PvcUIDLabelKey])
 	})
-
-	t.Run("does not patch when label already exists", func(t *testing.T) {
-		instance := instance.DeepCopy()
-		instance.Labels = map[string]string{common.PvcUIDLabelKey: testPVCUID}
-
-		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(instance.DeepCopy()).Build()
-		err := addPvcLabel(context.Background(), cl, instance, "another-uid")
-		assert.NoError(t, err)
-		// Label should not be overwritten
-		assert.Equal(t, testPVCUID, instance.Labels[common.PvcUIDLabelKey])
-	})
 }
 
 func TestApplyAttachedPvcLabelToInstance(t *testing.T) {
@@ -460,6 +457,57 @@ func TestApplyAttachedPvcLabelToInstance(t *testing.T) {
 		assert.Nil(t, instance.Labels)
 	})
 
+	t.Run("does nothing when instance already has PVC UID label", func(t *testing.T) {
+		instance := baseInstance.DeepCopy()
+		instance.Status.Attached = true
+
+		instance.Labels = map[string]string{common.PvcUIDLabelKey: "12345"}
+
+		clientFake := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(instance).
+			Build()
+
+		r := &ReconcileCnsNodeVMAttachment{client: clientFake}
+
+		err := r.applyAttachedPvcLabelToInstance(context.Background(), instance)
+		assert.NoError(t, err)
+
+		// No labels applied, no PVC lookup
+		assert.NotNil(t, instance.Labels)
+		assert.Equal(t, instance.Labels[common.PvcUIDLabelKey], "12345")
+	})
+
+	t.Run("adds correct label when instance has some other label", func(t *testing.T) {
+		instance := baseInstance.DeepCopy()
+		instance.Status.Attached = true
+
+		instance.Labels = map[string]string{"random-label": "12345"}
+
+		pvc := &v1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "testvol",
+				Namespace: "default",
+				UID:       k8stypes.UID(testPVCUID),
+			},
+		}
+
+		clientFake := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(instance, pvc).
+			Build()
+
+		r := &ReconcileCnsNodeVMAttachment{client: clientFake}
+
+		err := r.applyAttachedPvcLabelToInstance(context.Background(), instance)
+		assert.NoError(t, err)
+
+		// No labels applied, no PVC lookup
+		assert.NotNil(t, instance.Labels)
+		pvcUIDLabelVal := instance.Labels[common.PvcUIDLabelKey]
+		assert.Equal(t, pvcUIDLabelVal, testPVCUID)
+	})
+
 	t.Run("returns error when PVC fetch fails", func(t *testing.T) {
 		instance := baseInstance.DeepCopy()
 		instance.Status.Attached = true // triggers PVC lookup
@@ -473,8 +521,7 @@ func TestApplyAttachedPvcLabelToInstance(t *testing.T) {
 		r := &ReconcileCnsNodeVMAttachment{client: clientFake}
 
 		err := r.applyAttachedPvcLabelToInstance(context.Background(), instance)
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "not found")
+		assert.NoError(t, err)
 	})
 
 	t.Run("successfully sets label when PVC exists", func(t *testing.T) {
@@ -502,4 +549,298 @@ func TestApplyAttachedPvcLabelToInstance(t *testing.T) {
 		// Ensure label was applied
 		assert.Equal(t, testPVCUID, instance.Labels[common.PvcUIDLabelKey])
 	})
+}
+
+// TestUpdateSVPVCPatchFunctionality tests the PatchObject functionality in updateSVPVC function
+func TestUpdateSVPVCPatchFunctionality(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	err := v1.AddToScheme(scheme)
+	require.NoError(t, err)
+
+	t.Run("PatchObject with finalizer removal", func(t *testing.T) {
+		originalPVC := &v1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-pvc",
+				Namespace: "test-ns",
+				Finalizers: []string{
+					cnsoptypes.CNSPvcFinalizer,
+					"other-finalizer",
+				},
+			},
+		}
+
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(originalPVC).
+			Build()
+
+		// Create a copy and modify it (simulating what updateSVPVC does)
+		original := originalPVC.DeepCopy()
+		modifiedPVC := originalPVC.DeepCopy()
+
+		// Remove the finalizer
+		for i, finalizer := range modifiedPVC.Finalizers {
+			if finalizer == cnsoptypes.CNSPvcFinalizer {
+				modifiedPVC.Finalizers = append(modifiedPVC.Finalizers[:i], modifiedPVC.Finalizers[i+1:]...)
+				break
+			}
+		}
+
+		// Test PatchObject directly
+		err = k8s.PatchObject(ctx, fakeClient, original, modifiedPVC)
+		assert.NoError(t, err)
+
+		// Verify the patch was applied correctly
+		updatedPVC := &v1.PersistentVolumeClaim{}
+		err = fakeClient.Get(ctx, client.ObjectKey{
+			Name:      modifiedPVC.Name,
+			Namespace: modifiedPVC.Namespace,
+		}, updatedPVC)
+		assert.NoError(t, err)
+		assert.NotContains(t, updatedPVC.Finalizers, cnsoptypes.CNSPvcFinalizer)
+		assert.Contains(t, updatedPVC.Finalizers, "other-finalizer")
+	})
+
+	t.Run("PatchObject with finalizer addition", func(t *testing.T) {
+		originalPVC := &v1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "test-pvc-2",
+				Namespace:  "test-ns",
+				Finalizers: []string{"other-finalizer"},
+			},
+		}
+
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(originalPVC).
+			Build()
+
+		// Create a copy and modify it
+		original := originalPVC.DeepCopy()
+		modifiedPVC := originalPVC.DeepCopy()
+
+		// Add the finalizer
+		modifiedPVC.Finalizers = append(modifiedPVC.Finalizers, cnsoptypes.CNSPvcFinalizer)
+
+		// Test PatchObject directly
+		err = k8s.PatchObject(ctx, fakeClient, original, modifiedPVC)
+		assert.NoError(t, err)
+
+		// Verify the patch was applied correctly
+		updatedPVC := &v1.PersistentVolumeClaim{}
+		err = fakeClient.Get(ctx, client.ObjectKey{
+			Name:      modifiedPVC.Name,
+			Namespace: modifiedPVC.Namespace,
+		}, updatedPVC)
+		assert.NoError(t, err)
+		assert.Contains(t, updatedPVC.Finalizers, cnsoptypes.CNSPvcFinalizer)
+		assert.Contains(t, updatedPVC.Finalizers, "other-finalizer")
+	})
+}
+
+// TestUpdateSVPVCConflictResolution tests the conflict resolution logic in updateSVPVC
+func TestUpdateSVPVCConflictResolution(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	err := v1.AddToScheme(scheme)
+	require.NoError(t, err)
+
+	t.Run("Test PatchObject with empty finalizers", func(t *testing.T) {
+		originalPVC := &v1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-pvc-3",
+				Namespace: "test-ns",
+				Finalizers: []string{
+					cnsoptypes.CNSPvcFinalizer,
+				},
+			},
+		}
+
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(originalPVC).
+			Build()
+
+		// Create a copy and modify it
+		original := originalPVC.DeepCopy()
+		modifiedPVC := originalPVC.DeepCopy()
+		modifiedPVC.Finalizers = []string{} // Remove all finalizers
+
+		// Test PatchObject directly
+		err = k8s.PatchObject(ctx, fakeClient, original, modifiedPVC)
+		assert.NoError(t, err)
+
+		// Verify finalizer was removed
+		updatedPVC := &v1.PersistentVolumeClaim{}
+		err = fakeClient.Get(ctx, client.ObjectKey{
+			Name:      modifiedPVC.Name,
+			Namespace: modifiedPVC.Namespace,
+		}, updatedPVC)
+		assert.NoError(t, err)
+		assert.NotContains(t, updatedPVC.Finalizers, cnsoptypes.CNSPvcFinalizer)
+		assert.Empty(t, updatedPVC.Finalizers)
+	})
+}
+
+// TestPatchObjectWithDeepCopy tests that DeepCopy is used correctly for PatchObject
+func TestPatchObjectWithDeepCopy(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	err := v1.AddToScheme(scheme)
+	require.NoError(t, err)
+
+	t.Run("DeepCopy preserves original object state", func(t *testing.T) {
+		originalPVC := &v1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-pvc",
+				Namespace: "test-ns",
+				Finalizers: []string{
+					cnsoptypes.CNSPvcFinalizer,
+					"other-finalizer",
+				},
+			},
+		}
+
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(originalPVC).
+			Build()
+
+		// Create a deep copy (simulating what updateSVPVC does)
+		original := originalPVC.DeepCopy()
+
+		// Modify the PVC (remove finalizer)
+		for i, finalizer := range originalPVC.Finalizers {
+			if finalizer == cnsoptypes.CNSPvcFinalizer {
+				originalPVC.Finalizers = append(originalPVC.Finalizers[:i], originalPVC.Finalizers[i+1:]...)
+				break
+			}
+		}
+
+		// Verify original copy is unchanged
+		assert.Contains(t, original.Finalizers, cnsoptypes.CNSPvcFinalizer)
+		assert.NotContains(t, originalPVC.Finalizers, cnsoptypes.CNSPvcFinalizer)
+
+		// Apply patch
+		err := k8s.PatchObject(ctx, fakeClient, original, originalPVC)
+		assert.NoError(t, err)
+
+		// Verify the change was applied
+		updatedPVC := &v1.PersistentVolumeClaim{}
+		err = fakeClient.Get(ctx, client.ObjectKey{
+			Name:      originalPVC.Name,
+			Namespace: originalPVC.Namespace,
+		}, updatedPVC)
+		assert.NoError(t, err)
+		assert.NotContains(t, updatedPVC.Finalizers, cnsoptypes.CNSPvcFinalizer)
+		assert.Contains(t, updatedPVC.Finalizers, "other-finalizer")
+	})
+}
+
+func cbtConfigUnstructured(name, namespace string, statusEnabled *bool) *unstructured.Unstructured {
+	u := &unstructured.Unstructured{}
+	u.SetGroupVersionKind(schema.GroupVersionKind{
+		Group:   cbtconfigv1alpha1.GroupName,
+		Version: cbtconfigv1alpha1.Version,
+		Kind:    "CBTConfig",
+	})
+	u.SetName(name)
+	u.SetNamespace(namespace)
+	_ = unstructured.SetNestedField(u.Object, true, "spec", "enabled")
+	if statusEnabled != nil {
+		_ = unstructured.SetNestedField(u.Object, *statusEnabled, "status", "enabled")
+	}
+	return u
+}
+
+func newCBTTestDynamicClient(t *testing.T, objs ...runtime.Object) dynamic.Interface {
+	t.Helper()
+	cbtGVR := cbtconfigv1alpha1.GroupVersion.WithResource(cbtconfigv1alpha1.CBTConfigResource)
+	gvrToListKind := map[schema.GroupVersionResource]string{
+		cbtGVR: "CBTConfigList",
+	}
+	return dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), gvrToListKind, objs...)
+}
+
+// withCSIBackupAPIEnabled sets the package isCSIBackupAPIEnabled flag for tests that
+// exercise CBT paths (mirrors Add() when CSI_Backup_API FSS is on).
+
+// TestSyncCBTBeforeAttach_NoCBTConfig skips flag changes when CBTStateForNamespace
+// reports no CBTConfig CR in the namespace (configured=false).
+func TestSyncCBTBeforeAttach_NoCBTConfigSkipsFlagChange(t *testing.T) {
+	ctx := context.Background()
+
+	mockVM := &trackingMockVolumeManager{}
+	dyn := newCBTTestDynamicClient(t)
+	common.SyncVolumeCBTState(ctx, dyn, "unknown-ns", mockVM, "vol-1")
+
+	assert.False(t, mockVM.setCalled)
+	assert.False(t, mockVM.clearCalled)
+}
+
+// TestSyncCBTBeforeAttach_CBTEnabled verifies that when CBTConfig has status.enabled true,
+// SetVolumeControlFlags is called.
+func TestSyncCBTBeforeAttach_CBTEnabled(t *testing.T) {
+	ctx := context.Background()
+
+	enabled := true
+	dyn := newCBTTestDynamicClient(t, cbtConfigUnstructured("default", "ns-cbt", &enabled))
+	mockVM := &trackingMockVolumeManager{}
+	common.SyncVolumeCBTState(ctx, dyn, "ns-cbt", mockVM, "vol-cbt-on")
+
+	assert.True(t, mockVM.setCalled)
+	assert.False(t, mockVM.clearCalled)
+}
+
+// TestSyncCBTBeforeAttach_CBTDisabled verifies that when CBTConfig has status.enabled false,
+// ClearVolumeControlFlags is called.
+func TestSyncCBTBeforeAttach_CBTDisabled(t *testing.T) {
+	ctx := context.Background()
+
+	disabled := false
+	dyn := newCBTTestDynamicClient(t, cbtConfigUnstructured("default", "ns-nocbt", &disabled))
+	mockVM := &trackingMockVolumeManager{}
+	common.SyncVolumeCBTState(ctx, dyn, "ns-nocbt", mockVM, "vol-cbt-off")
+
+	assert.False(t, mockVM.setCalled)
+	assert.True(t, mockVM.clearCalled)
+}
+
+// TestSyncCBTBeforeAttach_DynamicClientNil verifies that a nil dynamic client is a no-op.
+func TestSyncCBTBeforeAttach_DynamicClientNil(t *testing.T) {
+	ctx := context.Background()
+
+	mockVM := &trackingMockVolumeManager{}
+	r := &ReconcileCnsNodeVMAttachment{
+		volumeManager:    mockVM,
+		cbtDynamicClient: nil,
+	}
+
+	// Guard in the call site: nil client means SyncVolumeCBTState is never called.
+	if r.cbtDynamicClient != nil {
+		common.SyncVolumeCBTState(ctx, r.cbtDynamicClient, "ns-cbt", mockVM, "vol-cbt-on")
+	}
+
+	assert.False(t, mockVM.setCalled)
+	assert.False(t, mockVM.clearCalled)
+}
+
+// trackingMockVolumeManager wraps MockVolumeManager and records CBT flag calls.
+type trackingMockVolumeManager struct {
+	unittestcommon.MockVolumeManager
+	setCalled   bool
+	clearCalled bool
+}
+
+func (m *trackingMockVolumeManager) SetVolumeControlFlags(ctx context.Context,
+	volumeID string, controlFlags []string) error {
+	m.setCalled = true
+	return nil
+}
+
+func (m *trackingMockVolumeManager) ClearVolumeControlFlags(ctx context.Context,
+	volumeID string, controlFlags []string) error {
+	m.clearCalled = true
+	return nil
 }

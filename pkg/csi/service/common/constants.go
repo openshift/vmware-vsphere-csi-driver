@@ -90,6 +90,15 @@ const (
 	// AttributeStorageClassName represents name of the Storage Class.
 	AttributeStorageClassName = "csi.storage.k8s.io/sc/name"
 
+	// StorageClassVsanFileServicePolicy is the supervisor StorageClass for vSAN file service (immediate binding).
+	StorageClassVsanFileServicePolicy = "vsan-file-service-policy"
+	// StorageClassVsanFileServicePolicyLateBinding is the supervisor StorageClass for vSAN file service (late binding).
+	StorageClassVsanFileServicePolicyLateBinding = "vsan-file-service-policy-latebinding"
+
+	// FVSVolumeIDPrefix is the CSI volume ID prefix for the FVS FileVolume CR workflow
+	// (fv:<instance-namespace>:<filevolume-name>).
+	FVSVolumeIDPrefix = "fv:"
+
 	// AttributeIsLinkedClone represents if this is a linked clone request
 	AttributeIsLinkedClone = "csi.vsphere.volume/fast-provisioning"
 
@@ -295,6 +304,14 @@ const (
 	// VolHealthStatusInaccessible is volume health status for inaccessible volume.
 	VolHealthStatusInaccessible = "inaccessible"
 
+	// FileVolumeConditionBackendReady is the condition type on a FileVolume CR
+	// indicating that the VDFS backend volume is created and accessible.
+	FileVolumeConditionBackendReady = "BackendReady"
+
+	// FileVolumeConditionExportReady is the condition type on a FileVolume CR
+	// indicating that the NFS export is configured and active.
+	FileVolumeConditionExportReady = "ExportReady"
+
 	// AnnIgnoreInaccessiblePV is annotation key on volume claim to indicate
 	// if inaccessible PV can be fake attached.
 	AnnIgnoreInaccessiblePV = "pv.attach.kubernetes.io/ignore-if-inaccessible"
@@ -347,6 +364,13 @@ const (
 	// VolumeSnapshotInfoKey represents the annotation key of the fcd-id + snapshot-id
 	// on the VolumeSnapshot CR
 	VolumeSnapshotInfoKey = "csi.vsphere.volume/snapshot"
+
+	// VolumeSnapshotChangeIDKey represents the annotation key that stores the
+	// vSphere change-id of the FCD snapshot on a VolumeSnapshot CR. In the paravirtual
+	// architecture the Supervisor populates this annotation on the Supervisor VolumeSnapshot
+	// during CreateSnapshot, and the guest pvCSI driver mirrors the same value onto the
+	// guest-cluster VolumeSnapshot so both clusters expose identical change-ids.
+	VolumeSnapshotChangeIDKey = "csi.vsphere.volume/change-id"
 
 	// SupervisorVolumeSnapshotAnnotationKey represents the annotation key on VolumeSnapshot CR
 	// in Supervisor cluster which is used to indicate that snapshot operation is initiated from
@@ -409,15 +433,11 @@ const (
 	DefaultFeatureEnablementCheckInterval = 1 * time.Minute
 	// OnlineVolumeExtend guards the feature for online volume expansion.
 	OnlineVolumeExtend = "online-volume-extend"
-	// CSIMigration is feature flag for migrating in-tree vSphere volumes to CSI.
-	CSIMigration = "csi-migration"
 	// CSISVFeatureStateReplication is feature flag for SV feature state
 	// replication feature.
 	CSISVFeatureStateReplication = "csi-sv-feature-states-replication"
 	// FileVolume is feature flag name for file volume support in WCP.
 	FileVolume = "file-volume"
-	// FakeAttach is the feature flag for fake attach support in WCP.
-	FakeAttach = "fake-attach"
 	// TriggerCSIFullSyync is feature flag to trigger full sync.
 	TriggerCsiFullSync = "trigger-csi-fullsync"
 	// CSIVolumeManagerIdempotency is the feature flag for idempotency handling
@@ -438,11 +458,6 @@ const (
 	PVtoBackingDiskObjectIdMapping = "pv-to-backingdiskobjectid-mapping"
 	// Block Create Volume for datastores that are in suspended mode
 	CnsMgrSuspendCreateVolume = "cnsmgr-suspend-create-volume"
-	// CSIInternalGeneratedClusterID enables support to generate unique cluster
-	// ID internally if user doesn't provide it in vSphere config secret.
-	CSIInternalGeneratedClusterID = "csi-internal-generated-cluster-id"
-	// TopologyAwareFileVolume enables provisioning of file volumes in a topology enabled environment
-	TopologyAwareFileVolume = "topology-aware-file-volume"
 	// PodVMOnStretchedSupervisor is the WCP FSS which determines if PodVM
 	// support is available on stretched supervisor cluster.
 	PodVMOnStretchedSupervisor = "PodVM_On_Stretched_Supervisor_Supported"
@@ -485,28 +500,49 @@ const (
 	LinkedCloneSupport = "supports_FCD_linked_clone"
 	// LinkedCloneSupportFSS is an FSS for LinkedClone support in pvcsi
 	LinkedCloneSupportFSS = "linked-clone-support"
+	// VsanFileVolumeService is the WCP capability for provisioning file volumes using the vSAN file service architecture.
+	VsanFileVolumeService = "supports_vsan_fileservice"
+	// VsanFileVolumeServiceSupportFSS is the PVCSI FSS paired with VsanFileVolumeService on the supervisor.
+	VsanFileVolumeServiceSupportFSS = "vsan-file-volume-service-support"
 	// WCPVMServiceVMSnapshots is a supervisor capability indicating
 	// if supports_VM_service_VM_snapshots FSS is enabled
 	WCPVMServiceVMSnapshots = "supports_VM_service_VM_snapshots"
 	// HighPVNodeDensity is an FSS for guest cluster nodes that, when enabled,
 	// raises MAX_VOLUMES_PER_NODE from 59 to 255 in NodeGetInfo responses.
 	HighPVNodeDensity = "high-pv-node-density"
+	// CSI_Backup_API is an WCP capability for Changed Block Tracking(CBT) support in CNS-CSI.
+	// This is a feature to support Changed Block Tracking (CBT) for efficient
+	// backup and restore operations using CSI SnapshotMetadata service.
+	// This enables GetMetadataAllocated and GetMetadataDelta RPCs.
+	CSI_Backup_API = "supports_CSI_Backup_API"
+	// CSI_Backup_API_FSS is an FSS for Changed Block Tracking(CBT) support in pvCSI
+	CSI_Backup_API_FSS = "CSI_Backup_API"
+	// SupportsExposingStoragePolicyAttributes is the supervisor capability that gates exposing
+	// storage policy attributes to devops users.
+	SupportsExposingStoragePolicyAttributes = "supports_exposing_storage_policy_attributes"
+	// SupportsPerNamespaceNetworkProviders is a WCP capability indicating that network provider
+	// is resolved per namespace (NetworkSettings CR) rather than from the global wcp-network-config.
+	SupportsPerNamespaceNetworkProviders = "supports_per_namespace_network_providers"
 )
 
 var WCPFeatureStates = map[string]struct{}{
-	PodVMOnStretchedSupervisor:     {},
-	CSIDetachOnSupervisor:          {},
-	WorkloadDomainIsolation:        {},
-	VPCCapabilitySupervisor:        {},
-	VolFromSnapshotOnTargetDs:      {},
-	SharedDiskFss:                  {},
-	LinkedCloneSupport:             {},
-	WCPMobilityNonDisruptiveImport: {},
-	WCPVMServiceVMSnapshots:        {},
-	BYOKEncryption:                 {},
-	FCDTransactionSupport:          {},
-	MultipleClustersPerVsphereZone: {},
-	FileVolumesWithVmService:       {},
+	PodVMOnStretchedSupervisor:              {},
+	CSIDetachOnSupervisor:                   {},
+	WorkloadDomainIsolation:                 {},
+	VPCCapabilitySupervisor:                 {},
+	VolFromSnapshotOnTargetDs:               {},
+	SharedDiskFss:                           {},
+	LinkedCloneSupport:                      {},
+	WCPMobilityNonDisruptiveImport:          {},
+	WCPVMServiceVMSnapshots:                 {},
+	BYOKEncryption:                          {},
+	FCDTransactionSupport:                   {},
+	MultipleClustersPerVsphereZone:          {},
+	FileVolumesWithVmService:                {},
+	VsanFileVolumeService:                   {},
+	CSI_Backup_API:                          {},
+	SupportsExposingStoragePolicyAttributes: {},
+	SupportsPerNamespaceNetworkProviders:    {},
 }
 
 // WCPFeatureStatesSupportsLateEnablement contains capabilities that can be enabled later
@@ -514,13 +550,17 @@ var WCPFeatureStates = map[string]struct{}{
 // During FSS check if driver detects that the capabilities is disabled in the cached configmap,
 // it will re-fetch the configmap and update the cached configmap.
 var WCPFeatureStatesSupportsLateEnablement = map[string]struct{}{
-	WorkloadDomainIsolation:        {},
-	LinkedCloneSupport:             {},
-	MultipleClustersPerVsphereZone: {},
-	WCPVMServiceVMSnapshots:        {},
-	BYOKEncryption:                 {},
-	SharedDiskFss:                  {},
-	FileVolumesWithVmService:       {},
+	WorkloadDomainIsolation:                 {},
+	LinkedCloneSupport:                      {},
+	MultipleClustersPerVsphereZone:          {},
+	WCPVMServiceVMSnapshots:                 {},
+	BYOKEncryption:                          {},
+	SharedDiskFss:                           {},
+	FileVolumesWithVmService:                {},
+	VsanFileVolumeService:                   {},
+	CSI_Backup_API:                          {},
+	SupportsExposingStoragePolicyAttributes: {},
+	SupportsPerNamespaceNetworkProviders:    {},
 }
 
 // WCPFeatureAssociatedWithPVCSI contains FSS name used in PVCSI and associated WCP Capability name on a
@@ -528,6 +568,8 @@ var WCPFeatureStatesSupportsLateEnablement = map[string]struct{}{
 // on supervisor cluster. If PVCSI feature is enabled, then we need to check if associated Capability is enabled
 // or not on the supervisor cluster to decide if effective value of this FSS is enabled or disabled.
 var WCPFeatureStateAssociatedWithPVCSI = map[string]string{
-	WorkloadDomainIsolationFSS: WorkloadDomainIsolation,
-	LinkedCloneSupportFSS:      LinkedCloneSupport,
+	WorkloadDomainIsolationFSS:      WorkloadDomainIsolation,
+	LinkedCloneSupportFSS:           LinkedCloneSupport,
+	VsanFileVolumeServiceSupportFSS: VsanFileVolumeService,
+	CSI_Backup_API_FSS:              CSI_Backup_API,
 }

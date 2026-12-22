@@ -16,7 +16,7 @@ metadata:
   name: vsphere-csi-controller-role
 rules:
   - apiGroups: [""]
-    resources: ["nodes", "pods", "resourcequotas", "namespaces", "services"]
+    resources: ["nodes", "pods", "resourcequotas", "namespaces", "services", "secrets"]
     verbs: ["get", "list", "watch"]
   - apiGroups: [""]
     resources: ["configmaps"]
@@ -34,6 +34,9 @@ rules:
     resources: ["storageclasses"]
     verbs: ["get", "list", "watch", "patch"]
   - apiGroups: ["storage.k8s.io"]
+    resources: ["volumeattributesclasses"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["storage.k8s.io"]
     resources: ["csinodes"]
     verbs: ["get", "list", "watch", "create", "delete"]
   - apiGroups: [""]
@@ -46,8 +49,11 @@ rules:
     resources: ["volumeattachments/status"]
     verbs: ["patch"]
   - apiGroups: ["cns.vmware.com"]
-    resources: ["cnsvolumemetadatas", "cnsfileaccessconfigs", "cnsfileaccessconfigs/status"]
+    resources: ["cnsvolumemetadatas", "cnsfileaccessconfigs", "cnsfileaccessconfigs/status", "clusterstoragepolicyinfos", "clusterstoragepolicyinfos/status"]
     verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: ["cns.vmware.com"]
+    resources: ["clusterstoragepolicyinfos"]
+    verbs: ["create"]
   - apiGroups: ["cns.vmware.com"]
     resources: ["cnsnodevmattachments", "cnsnodevmbatchattachments", "cnsnodevmbatchattachments/status", "cnsnodevmattachments/status"]
     verbs: ["get", "list", "watch", "update", "patch"]
@@ -126,6 +132,15 @@ rules:
   - apiGroups: ["crd.nsx.vmware.com"]
     resources: ["networkinfos"]
     verbs: ["get", "watch", "list"]
+  - apiGroups: ["crd.nsx.vmware.com"]
+    resources: ["vpcnetworkconfigurations"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["fvs.vcf.broadcom.com"]
+    resources: ["filevolumes"]
+    verbs: ["get", "list", "watch", "create", "delete", "patch", "update"]
+  - apiGroups: ["fvs.vcf.broadcom.com"]
+    resources: ["filevolumeservices"]
+    verbs: ["get", "list", "watch"]
   - apiGroups: ["encryption.vmware.com"]
     resources: ["encryptionclasses"]
     verbs: ["get", "list", "watch"]
@@ -140,6 +155,15 @@ rules:
     verbs: ["get", "list", "patch", "update", "watch"]
   - apiGroups: ["iaas.vmware.com"]
     resources: ["capabilities"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["cnsdp.vmware.com"]
+    resources: ["cbtconfigs"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["cbt.storage.k8s.io"]
+    resources: ["snapshotmetadataservices"]
+    verbs: ["get", "list", "watch", "patch", "update"]
+  - apiGroups: ["cert-manager.io"]
+    resources: ["certificates", "certificates/status"]
     verbs: ["get", "list", "watch"]
 ---
 kind: ClusterRoleBinding
@@ -310,7 +334,7 @@ spec:
       priorityClassName: system-node-critical
       containers:
         - name: csi-provisioner
-          image: localhost:5000/vmware/csi-provisioner/csi-provisioner:v5.0.2_vmware.12
+          image: localhost:5000/vmware/csi-provisioner/csi-provisioner:v6.1.0_vmware.1
           args:
             - "--v=4"
             - "--timeout=300s"
@@ -352,6 +376,7 @@ spec:
         - name: csi-attacher
           image: localhost:5000/vmware.io/csi-attacher:v4.10.0_vmware.1
           args:
+            - "--reconcile-sync=5m"
             - "--v=4"
             - "--timeout=300s"
             - "--csi-address=$(ADDRESS)"
@@ -378,7 +403,7 @@ spec:
             - name: socket-dir
               mountPath: /csi
         - name: csi-resizer
-          image: localhost:5000/vmware/kubernetes-csi_external-resizer/kubernetes-csi_external-resizer:v1.12.0_vmware.1
+          image: localhost:5000/vmware/kubernetes-csi_external-resizer/kubernetes-csi_external-resizer:v2.1.0_vmware.1
           imagePullPolicy: IfNotPresent
           args:
             - --v=4
@@ -500,6 +525,8 @@ spec:
               value: "20"
             - name: WORKER_THREADS_NODEVM_BATCH_ATTACH
               value: "20"
+            - name: WORKER_THREADS_CLUSTER_STORAGE_POLICY_INFO
+              value: "4"
             - name: POD_POLL_INTERVAL_SECONDS
               value: "2"
             - name: POD_LISTENER_SERVICE_PORT
@@ -590,7 +617,6 @@ data:
   "file-volume": "true"
   "trigger-csi-fullsync": "false"
   "csi-sv-feature-states-replication": "true"
-  "fake-attach": "true"
   "improved-csi-idempotency": "true"
   "block-volume-snapshot": "true"
   "tkgs-ha": "true"

@@ -66,9 +66,8 @@ var getPVsInBoundAvailableOrReleased = func(ctx context.Context,
 		return nil, err
 	}
 	for _, pv := range allPVs {
-		if (pv.Spec.CSI != nil && pv.Spec.CSI.Driver == csitypes.Name) ||
-			(metadataSyncer.coCommonInterface.IsFSSEnabled(ctx, common.CSIMigration) && pv.Spec.VsphereVolume != nil &&
-				isValidvSphereVolume(ctx, pv)) {
+		if (pv.Spec.CSI != nil && pv.Spec.CSI.Driver == csitypes.Name) || (pv.Spec.VsphereVolume != nil &&
+			isValidvSphereVolume(ctx, pv)) {
 			log.Debugf("FullSync: pv %v is in state %v", pv.Name, pv.Status.Phase)
 			if pv.Status.Phase == v1.VolumeBound || pv.Status.Phase == v1.VolumeAvailable ||
 				pv.Status.Phase == v1.VolumeReleased {
@@ -156,14 +155,7 @@ func IsValidVolume(ctx context.Context, volume v1.Volume, pod *v1.Pod,
 		// Verify volume is a in-tree VCP volume.
 		if pv.Spec.VsphereVolume != nil {
 			// Check if migration feature switch is enabled.
-			if metadataSyncer.coCommonInterface.IsFSSEnabled(ctx, common.CSIMigration) {
-				if !isValidvSphereVolume(ctx, pv) {
-					return false, nil, nil
-				}
-			} else {
-				log.Debugf(
-					"%s feature switch is disabled. Cannot update vSphere volume metadata %s for the pod %s in namespace %s",
-					common.CSIMigration, pv.Name, pod.Name, pod.Namespace)
+			if !isValidvSphereVolume(ctx, pv) {
 				return false, nil, nil
 			}
 		} else {
@@ -304,6 +296,53 @@ func isValidvSphereVolume(ctx context.Context, pv *v1.PersistentVolume) bool {
 	if pv.ObjectMeta.Annotations[common.AnnDynamicallyProvisioned] == csitypes.Name {
 		log.Debugf("%v annotation found with value %q for PV: %q",
 			common.AnnDynamicallyProvisioned, csitypes.Name, pv.Name)
+		return true
+	}
+	return false
+}
+
+// isFVSPersistentVolume returns true when the supplied PV was provisioned by the new
+// vSAN FileVolumeService on the supervisor. Detection relies on the FVS volume-id
+// prefix carried in pv.Spec.CSI.VolumeHandle which is set by the supervisor controller
+// when routing through the FileVolume CR workflow. The volume-handle check is delegated
+// to the shared helper common.IsFVSVolumeHandle so the guest-cluster
+// ControllerPublish/Unpublish path and this metadata syncer agree on the predicate.
+//
+// This is the supervisor-side identification helper. Guest clusters cannot rely on the
+// volume handle (which is opaque to them) and use common.IsFVSStorageClassName instead.
+func isFVSPersistentVolume(pv *v1.PersistentVolume) bool {
+	if pv == nil || pv.Spec.CSI == nil {
+		return false
+	}
+	return common.IsFVSVolumeHandle(pv.Spec.CSI.VolumeHandle)
+}
+
+// shouldSkipFVSMetadataPush decides whether the metadata syncer / full-sync should
+// skip pushing volume metadata for the supplied PV in the supervisor cluster.
+// Returns true only when the VsanFileVolumeService capability is enabled AND the
+// PV carries the FVS volume-id prefix. Volumes provisioned via the legacy CNS path
+// continue to receive metadata updates as before.
+func shouldSkipFVSMetadataPushSupervisor(pv *v1.PersistentVolume) bool {
+	if !IsVsanFileVolumeServiceEnabled {
+		return false
+	}
+	return isFVSPersistentVolume(pv)
+}
+
+// shouldSkipFVSMetadataPushGuest decides whether the guest-cluster metadata syncer /
+// full-sync should skip pushing CnsVolumeMetadata for a PVC/PV pair. Returns true
+// only when the guest FVS gate IsVsanFileVolumeServiceEnabled is true (PVCSI FSS plus
+// supervisor capability, set at init) AND the PVC's storage class matches an FVS
+// storage class. The PV is checked as a fallback when the PVC reference is nil but
+// the PV carries the storage class name.
+func shouldSkipFVSMetadataPushGuest(pvc *v1.PersistentVolumeClaim, pv *v1.PersistentVolume) bool {
+	if !IsVsanFileVolumeServiceEnabled {
+		return false
+	}
+	if common.IsFVSPersistentVolumeClaim(pvc) {
+		return true
+	}
+	if pv != nil && common.IsFVSStorageClassName(pv.Spec.StorageClassName) {
 		return true
 	}
 	return false
@@ -611,25 +650,13 @@ func getPVsInBoundAvailableOrReleasedForVc(ctx context.Context, metadataSyncer *
 	for _, pv := range allPvs {
 		// Check if the PV is an in-tree volume.
 		if pv.Spec.CSI == nil {
-			if metadataSyncer.coCommonInterface.IsFSSEnabled(ctx, common.CSIMigration) &&
-				pv.Spec.VsphereVolume != nil {
+			if pv.Spec.VsphereVolume != nil {
 				return nil, logger.LogNewErrorf(log,
 					"In-tree volumes are not supported on a multi VC set up."+
 						"Found in-tree volume %q.", pv.Name)
 			}
 			return nil, logger.LogNewErrorf(log,
 				"Invalid PV %s with empty volume handle.", pv.Name)
-		}
-
-		// Check if the PV is a file share volume.
-		if IsFileVolume(pv) {
-			isTopologyAwareFileVolumeEnabled := metadataSyncer.coCommonInterface.IsFSSEnabled(ctx,
-				common.TopologyAwareFileVolume)
-			if !isTopologyAwareFileVolumeEnabled {
-				return nil, logger.LogNewErrorf(log,
-					"File share volumes are not supported on a multi VC set up."+
-						"Found file share volume %s.", pv.Name)
-			}
 		}
 
 		if volumeInfoService == nil {
@@ -797,8 +824,7 @@ func createMissingFileVolumeInfoCrs(ctx context.Context, metadataSyncer *metadat
 	fileVolumes := make([]*v1.PersistentVolume, 0)
 	for _, pv := range allPvs {
 		if pv.Spec.CSI == nil {
-			if metadataSyncer.coCommonInterface.IsFSSEnabled(ctx, common.CSIMigration) &&
-				pv.Spec.VsphereVolume != nil {
+			if pv.Spec.VsphereVolume != nil {
 				log.Errorf("In-tree volumes are not supported on a multi VC set up."+
 					"Found in-tree volume %s.", pv.Name)
 				return

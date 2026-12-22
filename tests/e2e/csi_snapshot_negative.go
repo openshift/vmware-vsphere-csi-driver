@@ -127,6 +127,12 @@ var _ = ginkgo.Describe("[block-snapshot-negative] Volume Snapshot Fault-Injecti
 		} else {
 			pandoraSyncWaitTime = defaultPandoraSyncWaitTime
 		}
+
+		if guestCluster {
+			svcClient, svNamespace := getSvcClientAndNamespace()
+			setResourceQuota(svcClient, svNamespace, rqLimit)
+		}
+
 	})
 
 	ginkgo.AfterEach(func() {
@@ -135,10 +141,7 @@ var _ = ginkgo.Describe("[block-snapshot-negative] Volume Snapshot Fault-Injecti
 		if supervisorCluster {
 			deleteResourceQuota(client, namespace)
 		}
-		if guestCluster {
-			svcClient, svNamespace := getSvcClientAndNamespace()
-			setResourceQuota(svcClient, svNamespace, rqLimit)
-		}
+
 		if isServiceStopped {
 			if serviceName == "CSI" {
 				framework.Logf("Starting CSI driver")
@@ -167,6 +170,13 @@ var _ = ginkgo.Describe("[block-snapshot-negative] Volume Snapshot Fault-Injecti
 				err = waitVCenterServiceToBeInState(ctx, serviceName, vcAddress, svcRunningMessage)
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			}
+
+			if guestCluster {
+				svcClient, svNamespace := getSvcClientAndNamespace()
+				setResourceQuota(svcClient, svNamespace, rqLimit)
+				dumpSvcNsEventsOnTestFailure(svcClient, svNamespace)
+			}
+
 		}
 
 		ginkgo.By(fmt.Sprintf("Resetting provisioner time interval to %s sec", defaultProvisionerTimeInSec))
@@ -254,7 +264,7 @@ var _ = ginkgo.Describe("[block-snapshot-negative] Volume Snapshot Fault-Injecti
 	       as run a scenario with improved_idempotency disabled
 	*/
 	ginkgo.It("[pq-f-wcp-neg-snpt][block-vanilla-snapshot] [tkg-snapshot][supervisor-snapshot]"+
-		"create volume snapshot when hostd goes down", ginkgo.Label(p1, block, vanilla, tkg, snapshot,
+		"[vks-exp-nonprod] create volume snapshot when hostd goes down", ginkgo.Label(p1, block, vanilla, tkg, snapshot,
 		disruptive, negative, vc90), func() {
 
 		serviceName = hostdServiceName
@@ -272,7 +282,7 @@ var _ = ginkgo.Describe("[block-snapshot-negative] Volume Snapshot Fault-Injecti
 	})
 
 	ginkgo.It("[pq-f-wcp-neg-snpt][block-vanilla-snapshot] [tkg-snapshot][supervisor-snapshot]"+
-		"create volume snapshot when VPXD goes down", ginkgo.Label(p1, block, vanilla,
+		"[vks-exp-nonprod] create volume snapshot when VPXD goes down", ginkgo.Label(p1, block, vanilla,
 		tkg, snapshot, disruptive, vc90), func() {
 
 		serviceName = vpxdServiceName
@@ -281,7 +291,7 @@ var _ = ginkgo.Describe("[block-snapshot-negative] Volume Snapshot Fault-Injecti
 	})
 
 	ginkgo.It("[pq-f-wcp-neg-snpt][block-vanilla-snapshot] [tkg-snapshot][supervisor-snapshot]"+
-		"[pq-f-vks-snapshot] create volume snapshot when CNS goes down", ginkgo.Label(p1, block, vanilla,
+		"[vks-exp-nonprod] create volume snapshot when CNS goes down", ginkgo.Label(p1, block, vanilla,
 		tkg, snapshot, disruptive, negative, vc90), func() {
 
 		serviceName = vsanhealthServiceName

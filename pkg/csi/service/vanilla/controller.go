@@ -144,6 +144,7 @@ type controller struct {
 	authMgrs    map[string]*common.AuthManager
 	topologyMgr commoncotypes.ControllerTopologyService
 	csi.UnimplementedControllerServer
+	csi.UnimplementedSnapshotMetadataServer
 	topologyCalc TopologyCalculatorInterface
 }
 
@@ -155,10 +156,9 @@ var (
 	// This will hold mapping for VolumeID to vCenter for multi vCenter CSI topology deployment
 	volumeInfoService cnsvolumeinfo.VolumeInfoService
 
-	// The following variables hold feature states for CSI Migration
-	// and authorisation check.
-	csiMigrationEnabled, filterSuspendedDatastores,
-	isTopologyAwareFileVolumeEnabled, isCSITransactionSupportEnabled bool
+	// The following variables hold feature states for
+	// authorisation check.
+	filterSuspendedDatastores, isCSITransactionSupportEnabled bool
 
 	// variables for list volumes
 	volIDsInK8s             = make([]string, 0)
@@ -199,11 +199,8 @@ func (c *controller) Init(config *cnsconfig.Config, version string) error {
 		return err
 	}
 	// Check if the feature states are enabled.
-	csiMigrationEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.CSIMigration)
 	filterSuspendedDatastores = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
 		common.CnsMgrSuspendCreateVolume)
-	isTopologyAwareFileVolumeEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
-		common.TopologyAwareFileVolume)
 
 	vcManager := cnsvsphere.GetVirtualCenterManager(ctx)
 	// Multi vCenter feature enabled
@@ -232,7 +229,8 @@ func (c *controller) Init(config *cnsconfig.Config, version string) error {
 		c.managers.VcenterConfigs[vcenterconfig.Host] = vcenterconfig
 		volumeManager, err := cnsvolume.GetManager(ctx, vcenter,
 			operationStore, true, true,
-			multivCenterTopologyDeployment, cnstypes.CnsClusterFlavorVanilla)
+			multivCenterTopologyDeployment, cnstypes.CnsClusterFlavorVanilla, config.Global.ClusterID,
+			config.Global.ClusterDistribution)
 		if err != nil {
 			return logger.LogNewErrorf(log, "failed to create an instance of volume manager. err=%v", err)
 		}
@@ -356,18 +354,16 @@ func (c *controller) Init(config *cnsconfig.Config, version string) error {
 		log.Errorf("failed to watch on path: %q. err=%v", cfgDirPath, err)
 		return err
 	}
-	if commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.CSIMigration) {
-		if len(c.managers.VcenterConfigs) == 1 {
-			log.Info("CSI Migration Feature is Enabled. Loading Volume Migration Service")
-			volumeManager := c.managers.VolumeManagers[c.managers.CnsConfig.Global.VCenterIP]
-			volumeMigrationService, err = migration.GetVolumeMigrationService(ctx, &volumeManager, config, false)
-			if err != nil {
-				log.Errorf("failed to get migration service. Err: %v", err)
-				return err
-			}
-		} else {
-			log.Infof("vSphere CSI Migration is not supported on the multi vCenter setup")
+	if len(c.managers.VcenterConfigs) == 1 {
+		log.Info("CSI Migration Feature is Enabled. Loading Volume Migration Service")
+		volumeManager := c.managers.VolumeManagers[c.managers.CnsConfig.Global.VCenterIP]
+		volumeMigrationService, err = migration.GetVolumeMigrationService(ctx, &volumeManager, config, false)
+		if err != nil {
+			log.Errorf("failed to get migration service. Err: %v", err)
+			return err
 		}
+	} else {
+		log.Infof("vSphere CSI Migration is not supported on the multi vCenter setup")
 	}
 
 	// Create dynamic informer for CSINodeTopology instance if FSS is enabled.
@@ -488,7 +484,7 @@ func (c *controller) createBlockVolumeWithPlacementEngineForMultiVC(ctx context.
 	}
 	volSizeMB := int64(common.RoundUpSize(volSizeBytes, common.MbInBytes))
 
-	scParams, err := common.ParseStorageClassParams(ctx, req.Parameters, csiMigrationEnabled)
+	scParams, err := common.ParseStorageClassParams(ctx, req.Parameters)
 	// TODO: Need to figure out the fault returned by ParseStorageClassParams.
 	// Currently, just return "csi.fault.Internal".
 	if err != nil {
@@ -1135,10 +1131,8 @@ func (c *controller) createFileVolume(ctx context.Context, req *csi.CreateVolume
 	}
 	volSizeMB := int64(common.RoundUpSize(volSizeBytes, common.MbInBytes))
 
-	// Fetching the feature state for csi-migration before parsing storage class
-	// params.
-	csiMigrationFeatureState := commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.CSIMigration)
-	scParams, err := common.ParseStorageClassParams(ctx, req.Parameters, csiMigrationFeatureState)
+	// Parsing storage class params.
+	scParams, err := common.ParseStorageClassParams(ctx, req.Parameters)
 	// TODO: Need to figure out the fault returned by ParseStorageClassParams.
 	// Currently, just return "csi.fault.Internal".
 	if err != nil {
@@ -1272,12 +1266,6 @@ func (c *controller) createFileVolume(ctx context.Context, req *csi.CreateVolume
 		}
 		var combinedErrMssgs []string
 		if topologyRequirement != nil {
-			if !isTopologyAwareFileVolumeEnabled {
-				// Error out if TopologyRequirement is provided during file
-				// volume provisioning when FSS is turned off.
-				return nil, csifault.CSIInvalidArgumentFault, logger.LogNewErrorCode(log, codes.InvalidArgument,
-					"volume topology feature for file volumes is not supported.")
-			}
 			var topologySegmentsList []map[string]string
 			for vcHost, topologySegmentsList = range vcTopologySegmentsMap {
 				// Get VC instance.
@@ -1489,14 +1477,6 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 				"volume capability not supported. Err: %+v", err)
 		}
 		if common.IsFileVolumeRequest(ctx, volumeCapabilities) {
-			// Error out if TopologyRequirement is provided during file volume provisioning
-			// as this is not supported yet.
-			if !commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.TopologyAwareFileVolume) {
-				if req.GetAccessibilityRequirements() != nil {
-					return nil, csifault.CSIInvalidArgumentFault, logger.LogNewErrorCode(log, codes.InvalidArgument,
-						"volume topology feature for file volumes is not supported.")
-				}
-			}
 			volumeType = prometheus.PrometheusFileVolumeType
 			if len(c.managers.VcenterConfigs) > 1 {
 				isvSANFileServicesDisabledInAllVCs := true
@@ -1588,12 +1568,6 @@ func (c *controller) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequ
 		if strings.Contains(req.VolumeId, ".vmdk") {
 			volumeType = prometheus.PrometheusBlockVolumeType
 			cnsVolumeType = common.BlockVolumeType
-			// In-tree volume support.
-			if !commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.CSIMigration) {
-				// Migration feature switch is disabled.
-				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-					"volume-migration feature switch is disabled. Cannot use volume with vmdk path :%q", req.VolumeId)
-			}
 			// Migration feature switch is enabled.
 			volumePath = req.VolumeId
 			// In case if feature state switch is enabled after controller is
@@ -1617,16 +1591,7 @@ func (c *controller) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequ
 		}
 
 		if cnsVolumeType == common.UnknownVolumeType {
-			cnsVolumeType, err = common.GetCnsVolumeType(ctx, volumeManager, req.VolumeId)
-			if err != nil {
-				if err.Error() == common.ErrNotFound.Error() {
-					// The volume couldn't be found during query, assuming the delete operation as success
-					return &csi.DeleteVolumeResponse{}, "", nil
-				} else {
-					return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-						"failed to determine CNS volume type for volume: %q. Error: %+v", req.VolumeId, err)
-				}
-			}
+			cnsVolumeType = common.GetCnsVolumeType(ctx, req.VolumeId)
 			volumeType = convertCnsVolumeType(ctx, cnsVolumeType)
 		}
 		// Check if the volume contains CNS snapshots only for block volumes.
@@ -1772,12 +1737,6 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 			// Block Volume.
 			volumeType = prometheus.PrometheusBlockVolumeType
 			if strings.Contains(req.VolumeId, ".vmdk") {
-				// In-tree volume support.
-				if !commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.CSIMigration) {
-					// Migration feature switch is disabled.
-					return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-						"volume-migration feature switch is disabled. Cannot use volume with vmdk path :%q", req.VolumeId)
-				}
 				// Migration feature switch is enabled.
 				storagePolicyName := req.VolumeContext[common.AttributeStoragePolicyName]
 				volumePath := req.VolumeId
@@ -1877,30 +1836,10 @@ func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.Con
 				"failed to get volume manager for volume Id: %q. Error: %v", req.VolumeId, err)
 		}
 		if !strings.Contains(req.VolumeId, ".vmdk") {
-			// Check if volume is block or file, skip detach for file volume.
-			queryFilter := cnstypes.CnsQueryFilter{
-				VolumeIds: []cnstypes.CnsVolumeId{{Id: req.VolumeId}},
-			}
-			querySelection := cnstypes.CnsQuerySelection{
-				Names: []string{
-					string(cnstypes.QuerySelectionNameTypeVolumeType),
-				},
-			}
-			// Select only the volume type.
-			queryResult, err := volumeManager.QueryAllVolume(ctx, queryFilter, querySelection)
-			// TODO: QueryAllVolumeUtil need return faultType
-			//	and we should return the faultType.
-			// Currently, just return "csi.fault.Internal"
-			if err != nil {
-				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-					"queryVolume failed for volumeID: %q with err=%+v", req.VolumeId, err)
-			}
-
-			if len(queryResult.Volumes) == 0 {
-				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-					"volumeID %q not found in QueryVolume", req.VolumeId)
-			}
-			if queryResult.Volumes[0].VolumeType == common.FileVolumeType {
+			// Check if volume is file volume using volume ID prefix pattern.
+			// File volumes have "file:" prefix, so we can avoid expensive CNS QueryVolume call.
+			const FileVolumePrefix = "file:"
+			if strings.HasPrefix(req.VolumeId, FileVolumePrefix) {
 				volumeType = prometheus.PrometheusFileVolumeType
 				log.Infof("Skipping ControllerUnpublish for file volume %q", req.VolumeId)
 				return &csi.ControllerUnpublishVolumeResponse{}, "", nil
@@ -1908,11 +1847,6 @@ func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.Con
 		} else {
 			// In-tree volume support.
 			volumeType = prometheus.PrometheusBlockVolumeType
-			if !commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.CSIMigration) {
-				// Migration feature switch is disabled.
-				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-					"volume-migration feature switch is disabled. Cannot use volume with vmdk path: %q", req.VolumeId)
-			}
 			// Migration feature switch is enabled.
 			//
 			// ControllerUnpublishVolume will never be the first call back for vmdk
@@ -2274,17 +2208,6 @@ func (c *controller) processQueryResultsListVolumes(ctx context.Context, startin
 
 	for i := startingToken; i < len(cnsVolumes); i++ {
 		if cnsVolumes[i].VolumeType == common.FileVolumeType {
-			// If this is multi-VC configuration, then
-			// skip processing query results for file volumes
-			if len(c.managers.VcenterConfigs) > 1 {
-				isTopologyAwareFileVolumeEnabled := commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
-					common.TopologyAwareFileVolume)
-				if !isTopologyAwareFileVolumeEnabled {
-					log.Debugf("Skipping processing for file volume %v in multi-VC configuration", cnsVolumes[i].Name)
-					continue
-				}
-			}
-
 			volumeType = prometheus.PrometheusFileVolumeType
 			fileVolID := cnsVolumes[i].VolumeId.Id
 

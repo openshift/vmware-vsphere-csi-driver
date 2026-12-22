@@ -8,7 +8,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	vmopv1common "github.com/vmware-tanzu/vm-operator/api/v1alpha5/common"
+	vmopv1a5common "github.com/vmware-tanzu/vm-operator/api/v1alpha5/common"
 )
 
 const (
@@ -92,15 +92,55 @@ type VirtualMachineImageProductInfo struct {
 // VirtualMachineImageDiskInfo describes information about any disks associated with
 // this image.
 type VirtualMachineImageDiskInfo struct {
+
+	// +required
+
+	// Name is the unique identifier for the virtual disk.
+	Name string `json:"name"`
+
 	// +optional
 
-	// Capacity is the virtual disk capacity in bytes.
-	Capacity *resource.Quantity `json:"capacity,omitempty"`
+	// Limit is the total virtual disk capacity.
+	Limit *resource.Quantity `json:"limit,omitempty"`
 
 	// +optional
 
-	// Size is the estimated populated size of the virtual disk in bytes.
-	Size *resource.Quantity `json:"size,omitempty"`
+	// Requested is the minimum storage requirements for the virtual disk.
+	Requested *resource.Quantity `json:"requested,omitempty"`
+
+	// +optional
+
+	// ControllerType describes the type of controller to which this disk is
+	// attached.
+	ControllerType VirtualControllerType `json:"controllerType,omitempty"`
+
+	// +optional
+
+	// ControllerBusNumber describes bus number of the controller to which this
+	// disk is attached.
+	ControllerBusNumber *int32 `json:"controllerBusNumber,omitempty"`
+
+	// +optional
+
+	// UnitNumber describes the unit number for this disk.
+	UnitNumber *int32 `json:"unitNumber,omitempty"`
+}
+
+// GetControllerType returns the type of controller to which the disk is
+// attached.
+func (v VirtualMachineImageDiskInfo) GetControllerType() VirtualControllerType {
+	return v.ControllerType
+}
+
+// GetControllerBusNumber returns the bus number of the controller to which the
+// disk is connected.
+func (v VirtualMachineImageDiskInfo) GetControllerBusNumber() *int32 {
+	return v.ControllerBusNumber
+}
+
+// GetUnitNumber returns the disk's unit number.
+func (v VirtualMachineImageDiskInfo) GetUnitNumber() *int32 {
+	return v.UnitNumber
 }
 
 // VirtualMachineImageOSInfo describes the image's guest operating system.
@@ -152,7 +192,7 @@ type VirtualMachineImageSpec struct {
 
 	// ProviderRef is a reference to the resource that contains the source of
 	// this image's information.
-	ProviderRef *vmopv1common.LocalObjectRef `json:"providerRef,omitempty"`
+	ProviderRef *vmopv1a5common.LocalObjectRef `json:"providerRef,omitempty"`
 }
 
 // VirtualMachineImageStatus defines the observed state of VirtualMachineImage.
@@ -213,7 +253,7 @@ type VirtualMachineImageStatus struct {
 
 	// VMwareSystemProperties describes the observed VMware system properties defined for
 	// this image.
-	VMwareSystemProperties []vmopv1common.KeyValuePair `json:"vmwareSystemProperties,omitempty"`
+	VMwareSystemProperties []vmopv1a5common.KeyValuePair `json:"vmwareSystemProperties,omitempty"`
 
 	// +optional
 
@@ -221,6 +261,8 @@ type VirtualMachineImageStatus struct {
 	ProductInfo VirtualMachineImageProductInfo `json:"productInfo,omitempty"`
 
 	// +optional
+	// +listType=map
+	// +listMapKey=name
 
 	// Disks describes the observed disk information for this image.
 	Disks []VirtualMachineImageDiskInfo `json:"disks,omitempty"`
@@ -263,7 +305,6 @@ func (i *VirtualMachineImageStatus) SetConditions(conditions []metav1.Condition)
 
 // +kubebuilder:object:root=true
 // +kubebuilder:resource:scope=Namespaced,shortName=vmi;vmimage
-// +kubebuilder:storageversion
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Display Name",type="string",JSONPath=".status.name"
 // +kubebuilder:printcolumn:name="Type",type="string",JSONPath=".status.type"
@@ -301,7 +342,6 @@ type VirtualMachineImageList struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:resource:scope=Cluster,shortName=cvmi;cvmimage;clustervmi;clustervmimage
-// +kubebuilder:storageversion
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Display Name",type="string",JSONPath=".status.name"
 // +kubebuilder:printcolumn:name="Type",type="string",JSONPath=".status.type"

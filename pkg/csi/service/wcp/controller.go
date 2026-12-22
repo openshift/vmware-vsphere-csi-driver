@@ -41,7 +41,15 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes"
+	corelisters "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/client/config"
+	fvsapis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/filevolume"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/crypto"
 	cnsvolume "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
@@ -57,6 +65,7 @@ import (
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/internalapis/cnsvolumeinfo"
 	cnsvolumeinfov1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/internalapis/cnsvolumeinfo/v1alpha1"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/internalapis/cnsvolumeoperationrequest"
+	k8s "sigs.k8s.io/vsphere-csi-driver/v3/pkg/kubernetes"
 )
 
 const (
@@ -85,6 +94,10 @@ var (
 	isPodVMOnStretchSupervisorFSSEnabled bool
 	// IsMultipleClustersPerVsphereZoneFSSEnabled is true when supports_multiple_clusters_per_zone FSS is enabled.
 	IsMultipleClustersPerVsphereZoneFSSEnabled bool
+	// isVsanFileVolumeServiceFSSEnabled is true when supports_vsan_fileservice capability is enabled on the supervisor.
+	isVsanFileVolumeServiceFSSEnabled bool
+	// isCSIBackupAPIEnabled is true when supports_CSI_Backup_API FSS is enabled for CSI CBT support.
+	isCSIBackupAPIEnabled bool
 )
 
 var getCandidateDatastores = cnsvsphere.GetCandidateDatastoresInCluster
@@ -111,11 +124,16 @@ type snapshotLockManager struct {
 }
 
 type controller struct {
-	manager         *common.Manager
-	authMgr         common.AuthorizationService
-	topologyMgr     commoncotypes.ControllerTopologyService
-	snapshotLockMgr *snapshotLockManager
+	manager          *common.Manager
+	authMgr          common.AuthorizationService
+	topologyMgr      commoncotypes.ControllerTopologyService
+	snapshotLockMgr  *snapshotLockManager
+	k8sClient        kubernetes.Interface
+	dynamicClient    dynamic.Interface
+	namespaceLister  corelisters.NamespaceLister
+	fileVolumeClient ctrlclient.Client
 	csi.UnimplementedControllerServer
+	csi.UnimplementedSnapshotMetadataServer
 }
 
 // New creates a CNS controller.
@@ -177,6 +195,12 @@ func (c *controller) Init(config *cnsconfig.Config, version string) error {
 		common.FCDTransactionSupport)
 	IsMultipleClustersPerVsphereZoneFSSEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
 		common.MultipleClustersPerVsphereZone)
+	isVsanFileVolumeServiceFSSEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
+		common.VsanFileVolumeService)
+	if !commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.VsanFileVolumeService) {
+		go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, cnstypes.CnsClusterFlavorWorkload,
+			common.VsanFileVolumeService, "", "")
+	}
 	if !IsMultipleClustersPerVsphereZoneFSSEnabled {
 		go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, cnstypes.CnsClusterFlavorWorkload,
 			common.MultipleClustersPerVsphereZone, "", "")
@@ -190,6 +214,11 @@ func (c *controller) Init(config *cnsconfig.Config, version string) error {
 		common.SharedDiskFss) {
 		go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, cnstypes.CnsClusterFlavorWorkload,
 			common.SharedDiskFss, "", "")
+	}
+	isCSIBackupAPIEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.CSI_Backup_API)
+	if !isCSIBackupAPIEnabled {
+		go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, cnstypes.CnsClusterFlavorWorkload,
+			common.CSI_Backup_API, "", "")
 	}
 	if idempotencyHandlingEnabled {
 		log.Info("CSI Volume manager idempotency handling feature flag is enabled.")
@@ -207,7 +236,7 @@ func (c *controller) Init(config *cnsconfig.Config, version string) error {
 
 	volumeManager, err := cnsvolume.GetManager(ctx, vcenter, operationStore,
 		idempotencyHandlingEnabled, false,
-		false, cnstypes.CnsClusterFlavorWorkload)
+		false, cnstypes.CnsClusterFlavorWorkload, config.Global.SupervisorID, config.Global.ClusterDistribution)
 	if err != nil {
 		return logger.LogNewErrorf(log, "failed to create an instance of volume manager. err=%v", err)
 	}
@@ -234,6 +263,51 @@ func (c *controller) Init(config *cnsconfig.Config, version string) error {
 		locks: make(map[string]*volumeLock),
 	}
 	log.Info("Initialized snapshot lock manager for per-volume serialization")
+
+	// Initialize Kubernetes client
+	cfg, err := ctrlconfig.GetConfig()
+	if err != nil {
+		log.Errorf("failed to get Kubernetes config. err=%v", err)
+		return err
+	}
+	c.k8sClient, err = kubernetes.NewForConfig(cfg)
+	if err != nil {
+		log.Errorf("failed to create Kubernetes client. err=%v", err)
+		return err
+	}
+	log.Info("Initialized Kubernetes client")
+
+	// One dynamic client for File Volume Service and/or CBTConfig (CSI Backup) API.
+	if isVsanFileVolumeServiceFSSEnabled || isCSIBackupAPIEnabled {
+		c.dynamicClient, err = dynamic.NewForConfig(cfg)
+		if err != nil {
+			log.Errorf("failed to create dynamic Kubernetes client. err=%v", err)
+			return err
+		}
+		log.Info("Initialized dynamic Kubernetes client")
+	}
+	if isVsanFileVolumeServiceFSSEnabled {
+		fvsScheme := runtime.NewScheme()
+		if err = fvsapis.AddToScheme(fvsScheme); err != nil {
+			log.Errorf("failed to add FileVolume API types to scheme. err=%v", err)
+			return err
+		}
+		c.fileVolumeClient, err = ctrlclient.New(cfg, ctrlclient.Options{Scheme: fvsScheme})
+		if err != nil {
+			log.Errorf("failed to create FileVolume Kubernetes client. err=%v", err)
+			return err
+		}
+		log.Info("Initialized FileVolume Kubernetes client")
+
+		im := k8s.NewInformer(ctx, c.k8sClient, true)
+		im.InitNamespaceInformer()
+		im.Listen()
+		if nsSynced := im.NamespaceInformerSynced(); nsSynced != nil && !cache.WaitForCacheSync(ctx.Done(), nsSynced) {
+			return logger.LogNewErrorf(log, "FVS namespace informer cache sync failed")
+		}
+		c.namespaceLister = im.GetNamespaceLister()
+		log.Info("Namespace informer for FVS initialized")
+	}
 
 	vc, err := common.GetVCenter(ctx, c.manager)
 	if err != nil {
@@ -453,7 +527,7 @@ func (c *controller) ReloadConfiguration(reconnectToVCFromNewConfig bool) error 
 
 		volumeManager, err := cnsvolume.GetManager(ctx, vcenter, operationStore,
 			idempotencyHandlingEnabled, false,
-			false, cnstypes.CnsClusterFlavorWorkload)
+			false, cnstypes.CnsClusterFlavorWorkload, cfg.Global.SupervisorID, cfg.Global.ClusterDistribution)
 		if err != nil {
 			return logger.LogNewErrorf(log, "failed to create an instance of volume manager. err=%v", err)
 		}
@@ -1118,6 +1192,29 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 		}
 	}
 
+	if isCSIBackupAPIEnabled {
+		// It's the best effort scenario to enable the CBT before create volume.
+		// If any error occurs during CBT enablement, it may be deferred to attachment or
+		// periodic reconciler in syncer.
+		if pvcNamespace, ok := req.Parameters[common.AttributePvcNamespace]; ok && pvcNamespace != "" {
+			// Volumes are created with CBT off by default; only enable when the
+			// namespace has CBT active. enableCbt is true only when configured.
+			enableCbt, _, err := common.CBTStateForNamespace(ctx, c.dynamicClient, pvcNamespace)
+			if err != nil {
+				log.Warnf("failed to get CBTConfig for namespace %s: %+v", pvcNamespace, err)
+			} else if enableCbt {
+				volumeID := volumeInfo.VolumeID.Id
+				if err := common.SetVolumeCbtFlagsUtil(ctx, c.manager.VolumeManager, volumeID); err != nil {
+					log.Warnf("failed to set CBT %t for volume %s: %v", enableCbt, volumeID, err)
+				} else {
+					log.Infof("Successfully set CBT %t for volume %s", enableCbt, volumeID)
+				}
+			}
+		} else {
+			log.Warnf("failed to get PVC namespace from request parameters for volume %s", volumeInfo.VolumeID.Id)
+		}
+	}
+
 	return resp, "", nil
 }
 
@@ -1724,6 +1821,14 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 				return nil, csifault.CSIUnimplementedFault, logger.LogNewErrorCode(log, codes.Unimplemented,
 					"file volume feature is disabled on the cluster")
 			}
+			scName := req.Parameters[common.AttributeStorageClassName]
+			useFVS, err := shouldProvisionVsanFileVolumeViaFVS(ctx, scName)
+			if err != nil {
+				return nil, csifault.CSIInvalidArgumentFault, err
+			}
+			if useFVS {
+				return c.createFileVolumeViaFVS(ctx, req)
+			}
 			// Block file volume provisioning if FSS Workload_Domain_Isolation_Supported is enabled but
 			// 'fileVolumeActivated' field is set to false in vSphere config secret.
 			if isWorkloadDomainIsolationEnabled &&
@@ -1788,17 +1893,17 @@ func (c *controller) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequ
 			return nil, csifault.CSIInvalidArgumentFault, err
 		}
 		if cnsVolumeType == common.UnknownVolumeType {
-			cnsVolumeType, err = common.GetCnsVolumeType(ctx, c.manager.VolumeManager, req.VolumeId)
-			if err != nil {
-				if err.Error() == common.ErrNotFound.Error() {
-					// The volume couldn't be found during query, assuming the delete operation as success
-					return &csi.DeleteVolumeResponse{}, "", nil
-				} else {
-					return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-						"failed to determine CNS volume type for volume: %q. Error: %+v", req.VolumeId, err)
-				}
-			}
+			cnsVolumeType = common.GetCnsVolumeType(ctx, req.VolumeId)
 			volumeType = convertCnsVolumeType(ctx, cnsVolumeType)
+		}
+		// FVS-backed file volumes carry the "fv:<instance-namespace>:<filevolume-name>" id and are
+		// reclaimed by deleting the FileVolume CR; the FVS controllers handle the underlying vDFS
+		// volume cleanup via finalizer. Skip the legacy CNS DeleteVolume path for these handles.
+		// shouldDeleteFileVolumeViaFVS gates this branch on the supports_vsan_fileservice
+		// capability (VsanFileVolumeService FSS), mirroring shouldProvisionVsanFileVolumeViaFVS on
+		// the CreateVolume path.
+		if shouldDeleteFileVolumeViaFVS(req.VolumeId) {
+			return c.deleteFileVolumeViaFVS(ctx, req.VolumeId)
 		}
 		// Check if the volume contains CNS snapshots only for block volumes.
 		if cnsVolumeType == common.BlockVolumeType &&
@@ -1908,6 +2013,18 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 				volumeAttachment)
 		}
 
+		isBlockRequest := !isFileVolumeRequestInWcp(ctx, []*csi.VolumeCapability{req.GetVolumeCapability()})
+		if isCSIBackupAPIEnabled && isBlockRequest {
+			_, pvcNamespace, ok := commonco.ContainerOrchestratorUtility.GetPVCNameFromCSIVolumeID(req.VolumeId)
+			// Best-effort: sync CBT state before attach. Any failure is deferred
+			// to the periodic reconciler in the syncer.
+			if ok && pvcNamespace != "" {
+				common.SyncVolumeCBTState(ctx, c.dynamicClient, pvcNamespace, c.manager.VolumeManager, req.VolumeId)
+			} else {
+				log.Warnf("failed to get PVC namespace from request parameters for volume %s", req.VolumeId)
+			}
+		}
+
 		vmuuid, err := getPodVMUUID(ctx, req.VolumeId, req.NodeId)
 		if err != nil {
 			if e, ok := status.FromError(err); ok {
@@ -1961,40 +2078,38 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 		diskUUID, faultType, err := common.AttachVolumeUtil(ctx, c.manager.VolumeManager, podVM,
 			req.VolumeId, true)
 		if err != nil {
-			if commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.FakeAttach) {
-				log.Infof("Volume attachment failed. Checking if it can be fake attached")
-				var capabilities []*csi.VolumeCapability
-				capabilities = append(capabilities, req.VolumeCapability)
-				if !isFileVolumeRequestInWcp(ctx, capabilities) { // Block volume.
-					allowed, err := commonco.ContainerOrchestratorUtility.IsFakeAttachAllowed(ctx,
-						req.VolumeId, c.manager.VolumeManager)
-					if err != nil {
-						return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-							"failed to determine if volume: %s can be fake attached. Error: %+v", req.VolumeId, err)
-					}
-
-					if allowed {
-						// Mark the volume as fake attached before returning response.
-						err := commonco.ContainerOrchestratorUtility.MarkFakeAttached(ctx, req.VolumeId)
-						if err != nil {
-							return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-								"failed to mark volume: %s as fake attached. Error: %+v", req.VolumeId, err)
-						}
-
-						publishInfo := make(map[string]string)
-						publishInfo[common.AttributeDiskType] = common.DiskTypeBlockVolume
-						publishInfo[common.AttributeFakeAttached] = "true"
-
-						resp := &csi.ControllerPublishVolumeResponse{
-							PublishContext: publishInfo,
-						}
-						log.Infof("Volume %s has been fake attached", req.VolumeId)
-						return resp, "", nil
-					}
+			log.Infof("Volume attachment failed. Checking if it can be fake attached")
+			var capabilities []*csi.VolumeCapability
+			capabilities = append(capabilities, req.VolumeCapability)
+			if !isFileVolumeRequestInWcp(ctx, capabilities) { // Block volume.
+				allowed, err := commonco.ContainerOrchestratorUtility.IsFakeAttachAllowed(ctx,
+					req.VolumeId, c.manager.VolumeManager)
+				if err != nil {
+					return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
+						"failed to determine if volume: %s can be fake attached. Error: %+v", req.VolumeId, err)
 				}
 
-				log.Infof("Volume %s is not eligible to be fake attached", req.VolumeId)
+				if allowed {
+					// Mark the volume as fake attached before returning response.
+					err := commonco.ContainerOrchestratorUtility.MarkFakeAttached(ctx, req.VolumeId)
+					if err != nil {
+						return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
+							"failed to mark volume: %s as fake attached. Error: %+v", req.VolumeId, err)
+					}
+
+					publishInfo := make(map[string]string)
+					publishInfo[common.AttributeDiskType] = common.DiskTypeBlockVolume
+					publishInfo[common.AttributeFakeAttached] = "true"
+
+					resp := &csi.ControllerPublishVolumeResponse{
+						PublishContext: publishInfo,
+					}
+					log.Infof("Volume %s has been fake attached", req.VolumeId)
+					return resp, "", nil
+				}
 			}
+
+			log.Infof("Volume %s is not eligible to be fake attached", req.VolumeId)
 			log.Debugf("AttachVolumeUtil returns fault %s:", faultType)
 			return nil, faultType, logger.LogNewErrorCodef(log, codes.Internal,
 				"failed to attach volume with volumeID: %s. Error: %+v", req.VolumeId, err)
@@ -2123,14 +2238,12 @@ func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.Con
 				}
 			}
 
-			if commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.FakeAttach) {
-				// Check if the volume was fake attached and unmark it as not fake
-				// attached.
-				if err := commonco.ContainerOrchestratorUtility.ClearFakeAttached(ctx, req.VolumeId); err != nil {
-					msg := fmt.Sprintf("Failed to unmark volume as not fake attached. Error: %v", err)
-					log.Error(msg)
-					return nil, csifault.CSIInternalFault, err
-				}
+			// Check if the volume was fake attached and unmark it as not fake
+			// attached.
+			if err := commonco.ContainerOrchestratorUtility.ClearFakeAttached(ctx, req.VolumeId); err != nil {
+				msg := fmt.Sprintf("Failed to unmark volume as not fake attached. Error: %v", err)
+				log.Error(msg)
+				return nil, csifault.CSIInternalFault, err
 			}
 			return &csi.ControllerUnpublishVolumeResponse{}, "", nil
 		} else {
@@ -2267,14 +2380,12 @@ func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.Con
 					}
 				}
 			}
-			if commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.FakeAttach) {
-				// Check if the volume was fake attached and unmark it as not fake
-				// attached.
-				if err := commonco.ContainerOrchestratorUtility.ClearFakeAttached(ctx, req.VolumeId); err != nil {
-					msg := fmt.Sprintf("Failed to unmark volume as not fake attached. Error: %v", err)
-					log.Error(msg)
-					return nil, csifault.CSIInternalFault, err
-				}
+			// Check if the volume was fake attached and unmark it as not fake
+			// attached.
+			if err := commonco.ContainerOrchestratorUtility.ClearFakeAttached(ctx, req.VolumeId); err != nil {
+				msg := fmt.Sprintf("Failed to unmark volume as not fake attached. Error: %v", err)
+				log.Error(msg)
+				return nil, csifault.CSIInternalFault, err
 			}
 			return &csi.ControllerUnpublishVolumeResponse{}, "", nil
 		}
@@ -2525,7 +2636,7 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 		}
 
 		// Get snapshot limit from namespace ConfigMap
-		snapshotLimit, err := getSnapshotLimitForNamespace(ctx, volumeSnapshotNamespace)
+		snapshotLimit, err := getSnapshotLimitForNamespace(ctx, c.k8sClient, volumeSnapshotNamespace)
 		if err != nil {
 			return nil, logger.LogNewErrorCodef(log, codes.Internal,
 				"failed to get snapshot limit for namespace %q: %v", volumeSnapshotNamespace, err)
@@ -2631,10 +2742,14 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 			cnsSnapshotInfo.SnapshotLatestOperationCompleteTime, createSnapshotResponse)
 
 		volumeSnapshotName := req.Parameters[common.VolumeSnapshotNameKey]
-		log.Infof("Attempting to annotate volumesnapshot %s/%s with annotation %s:%s",
-			volumeSnapshotNamespace, volumeSnapshotName, common.VolumeSnapshotInfoKey, snapshotID)
+		annotations := map[string]string{common.VolumeSnapshotInfoKey: snapshotID}
+		if cnsSnapshotInfo.ChangedBlockTrackingId != "" {
+			annotations[common.VolumeSnapshotChangeIDKey] = cnsSnapshotInfo.ChangedBlockTrackingId
+		}
+		log.Infof("Attempting to annotate volumesnapshot %s/%s with annotations %v",
+			volumeSnapshotNamespace, volumeSnapshotName, annotations)
 		annotated, err := commonco.ContainerOrchestratorUtility.AnnotateVolumeSnapshot(ctx, volumeSnapshotName,
-			volumeSnapshotNamespace, map[string]string{common.VolumeSnapshotInfoKey: snapshotID})
+			volumeSnapshotNamespace, annotations)
 		if err != nil || !annotated {
 			log.Warnf("The snapshot: %s was created successfully, but failed to annotate volumesnapshot %s/%s"+
 				"with annotation %s:%s. Error: %v", snapshotID, volumeSnapshotNamespace,
@@ -2804,11 +2919,7 @@ func (c *controller) ControllerExpandVolume(ctx context.Context, req *csi.Contro
 		// Later we may need to define different csi faults.
 		// Check if the volume contains CNS snapshots only for block volumes.
 		if cnsVolumeType == common.UnknownVolumeType {
-			cnsVolumeType, err = common.GetCnsVolumeType(ctx, c.manager.VolumeManager, req.VolumeId)
-			if err != nil {
-				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-					"failed to determine CNS volume type for volume: %q. Error: %+v", req.VolumeId, err)
-			}
+			cnsVolumeType = common.GetCnsVolumeType(ctx, req.VolumeId)
 			volumeType = convertCnsVolumeType(ctx, cnsVolumeType)
 		}
 		if cnsVolumeType == common.BlockVolumeType &&
@@ -2828,6 +2939,16 @@ func (c *controller) ControllerExpandVolume(ctx context.Context, req *csi.Contro
 						"please delete snapshots before deleting the volume", req.VolumeId, snapshots)
 			}
 
+		}
+		// FVS-backed file volumes carry the "fv:<instance-namespace>:<filevolume-name>" id
+		// (not considered for migrated volumes yet) and are resized by patching spec.size on the
+		// FileVolume CR; the FVS controllers reconcile the underlying vDFS volume and bump
+		// status.lastAppliedSize when the new size has landed. Skip the legacy CNS ExpandVolume
+		// path (and its block-volume validation) for these handles.
+		// shouldExpandFileVolumeViaFVS gates this branch on the supports_vsan_fileservice capability
+		// (VsanFileVolumeService FSS), mirroring shouldDeleteFileVolumeViaFVS on DeleteVolume.
+		if shouldExpandFileVolumeViaFVS(req.VolumeId) {
+			return c.expandFileVolumeViaFVS(ctx, req)
 		}
 		isOnlineExpansionEnabled := commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.OnlineVolumeExtend)
 		err = validateWCPControllerExpandVolumeRequest(ctx, req, c.manager, isOnlineExpansionEnabled)

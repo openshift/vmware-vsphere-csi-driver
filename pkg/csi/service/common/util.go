@@ -29,13 +29,17 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	pbmtypes "github.com/vmware/govmomi/pbm/types"
 	"github.com/vmware/govmomi/vim25/types"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apiMeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 	crconfig "sigs.k8s.io/controller-runtime/pkg/client/config"
+	cbtconfigv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cbtconfig/v1alpha1"
 	cnsvolume "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
 	cnsconfig "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
@@ -241,66 +245,51 @@ func IsValidVolumeCapabilities(ctx context.Context, volCaps []*csi.VolumeCapabil
 
 // ParseStorageClassParams parses the params in the CSI CreateVolumeRequest API
 // call back to StorageClassParams structure.
-func ParseStorageClassParams(ctx context.Context, params map[string]string,
-	csiMigrationFeatureState bool) (*StorageClassParams, error) {
+func ParseStorageClassParams(ctx context.Context, params map[string]string) (*StorageClassParams, error) {
 	log := logger.GetLogger(ctx)
 	scParams := &StorageClassParams{
 		DatastoreURL:      "",
 		StoragePolicyName: "",
 	}
-	if !csiMigrationFeatureState {
-		for param, value := range params {
+	otherParams := make(map[string]string)
+	for param, value := range params {
+		param = strings.ToLower(param)
+		if param == AttributeDatastoreURL {
+			scParams.DatastoreURL = value
+		} else if param == AttributeStoragePolicyName {
+			scParams.StoragePolicyName = value
+		} else if param == AttributeFsType {
+			log.Warnf("param 'fstype' is deprecated, please use 'csi.storage.k8s.io/fstype' instead")
+		} else if param == CSIMigrationParams {
+			scParams.CSIMigration = value
+		} else {
+			otherParams[param] = value
+		}
+	}
+	// check otherParams belongs to in-tree migrated Parameters.
+	if scParams.CSIMigration == "true" {
+		for param, value := range otherParams {
 			param = strings.ToLower(param)
-			if param == AttributeDatastoreURL {
-				scParams.DatastoreURL = value
-			} else if param == AttributeStoragePolicyName {
-				scParams.StoragePolicyName = value
-			} else if param == AttributeFsType {
-				log.Warnf("param 'fstype' is deprecated, please use 'csi.storage.k8s.io/fstype' instead")
+			if param == DatastoreMigrationParam {
+				scParams.Datastore = value
+			} else if param == DiskFormatMigrationParam && value == "thin" {
+				continue
+			} else if param == HostFailuresToTolerateMigrationParam ||
+				param == ForceProvisioningMigrationParam || param == CacheReservationMigrationParam ||
+				param == DiskstripesMigrationParam || param == ObjectspacereservationMigrationParam ||
+				param == IopslimitMigrationParam {
+				return nil, fmt.Errorf("vSphere CSI driver does not support creating volume using "+
+					"in-tree vSphere volume plugin parameter key:%v, value:%v", param, value)
 			} else {
-				return nil, fmt.Errorf("invalid param: %q and value: %q", param, value)
+				return nil, fmt.Errorf("invalid parameter. key:%v, value:%v", param, value)
 			}
 		}
 	} else {
-		otherParams := make(map[string]string)
-		for param, value := range params {
-			param = strings.ToLower(param)
-			if param == AttributeDatastoreURL {
-				scParams.DatastoreURL = value
-			} else if param == AttributeStoragePolicyName {
-				scParams.StoragePolicyName = value
-			} else if param == AttributeFsType {
-				log.Warnf("param 'fstype' is deprecated, please use 'csi.storage.k8s.io/fstype' instead")
-			} else if param == CSIMigrationParams {
-				scParams.CSIMigration = value
-			} else {
-				otherParams[param] = value
-			}
-		}
-		// check otherParams belongs to in-tree migrated Parameters.
-		if scParams.CSIMigration == "true" {
-			for param, value := range otherParams {
-				param = strings.ToLower(param)
-				if param == DatastoreMigrationParam {
-					scParams.Datastore = value
-				} else if param == DiskFormatMigrationParam && value == "thin" {
-					continue
-				} else if param == HostFailuresToTolerateMigrationParam ||
-					param == ForceProvisioningMigrationParam || param == CacheReservationMigrationParam ||
-					param == DiskstripesMigrationParam || param == ObjectspacereservationMigrationParam ||
-					param == IopslimitMigrationParam {
-					return nil, fmt.Errorf("vSphere CSI driver does not support creating volume using "+
-						"in-tree vSphere volume plugin parameter key:%v, value:%v", param, value)
-				} else {
-					return nil, fmt.Errorf("invalid parameter. key:%v, value:%v", param, value)
-				}
-			}
-		} else {
-			if len(otherParams) != 0 {
-				return nil, fmt.Errorf("invalid parameters :%v", otherParams)
-			}
+		if len(otherParams) != 0 {
+			return nil, fmt.Errorf("invalid parameters :%v", otherParams)
 		}
 	}
+
 	return scParams, nil
 }
 
@@ -534,4 +523,160 @@ func GetCNSVolumeInfoPatch(ctx context.Context, CapacityInMb int64, volumeId str
 		}
 	}
 	return patch, nil
+}
+
+// CBTStateForNamespace reports the CBT state for the given namespace by
+// inspecting the first CBTConfig CR (namespace-scoped singleton).
+//
+// Return values:
+//   - enabled: true when the CBTConfig CR is configured and status.enabled is true.
+//   - configured: true when a CBTConfig CR exists in the namespace and its
+//     status.enabled field has been set by the operator, meaning the config is
+//     actively taking effect. False when no CR exists or the operator has not
+//     yet reconciled status.enabled (nil).
+//   - err: non-nil only when the API List call fails or the unstructured
+//     conversion fails. A missing CR or an unset status.enabled are not errors.
+func CBTStateForNamespace(
+	ctx context.Context,
+	dynClient dynamic.Interface,
+	pvcNamespace string,
+) (enabled bool, configured bool, err error) {
+	log := logger.GetLogger(ctx)
+
+	gvr := cbtconfigv1alpha1.GroupVersion.WithResource(cbtconfigv1alpha1.CBTConfigResource)
+	unstructuredList, err := dynClient.Resource(gvr).Namespace(pvcNamespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		// CRD not yet installed or API version absent from discovery — treat as not configured.
+		if apiMeta.IsNoMatchError(err) || apierrors.IsNotFound(err) {
+			log.Debugf("CBTConfig API unavailable in namespace %s, treating as not configured", pvcNamespace)
+			return false, false, nil
+		}
+		return false, false, fmt.Errorf("failed to list CBTConfig CRs in namespace %s: %w", pvcNamespace, err)
+	}
+
+	var cbtConfigList cbtconfigv1alpha1.CBTConfigList
+	if err = runtime.DefaultUnstructuredConverter.FromUnstructured(
+		unstructuredList.UnstructuredContent(), &cbtConfigList,
+	); err != nil {
+		return false, false, fmt.Errorf("failed to convert unstructured list to CBTConfigList: %w", err)
+	}
+
+	if len(cbtConfigList.Items) == 0 {
+		log.Debugf("No CBTConfig CRs found in namespace %s", pvcNamespace)
+		return false, false, nil
+	}
+
+	// CBTConfig CR is implemented with namespace-scoped singleton pattern.
+	cbtConfig := cbtConfigList.Items[0]
+	if cbtConfig.Status.Enabled == nil {
+		// CR exists but operator has not yet written status.enabled — not yet configured.
+		log.Debugf("CBTConfig Status.Enabled is not set for namespace %s", pvcNamespace)
+		return false, false, nil
+	}
+
+	log.Debugf("CBT enabled=%t (configured) for namespace %s", *cbtConfig.Status.Enabled, pvcNamespace)
+
+	return *cbtConfig.Status.Enabled, true, nil
+}
+
+// SyncVolumeCBTState resolves the CBT intent for pvcNamespace via CBTStateForNamespace
+// and applies the resulting enable/disable operation to every volume in volumeIDs.
+// Both SetVolumeControlFlags and ClearVolumeControlFlags are idempotent, so the
+// call is safe to repeat without querying current volume state.
+//
+// The function returns early (with debug logging) when the namespace has no
+// active CBTConfig. Outcomes per volume are logged at Warnf on failure and
+// Infof on success; callers do not need additional log lines around this call.
+func SyncVolumeCBTState(
+	ctx context.Context,
+	dynClient dynamic.Interface,
+	pvcNamespace string,
+	volumeManager cnsvolume.Manager,
+	volumeIDs ...string,
+) {
+	log := logger.GetLogger(ctx)
+
+	enabled, configured, err := CBTStateForNamespace(ctx, dynClient, pvcNamespace)
+	if err != nil {
+		log.Warnf("failed to get CBTConfig for namespace %s: %+v", pvcNamespace, err)
+		return
+	}
+	if !configured {
+		log.Debugf("CBTConfig not yet configured for namespace %s, skipping CBT flag change for volumes %v",
+			pvcNamespace, volumeIDs)
+		return
+	}
+
+	for _, volumeID := range volumeIDs {
+		var applyErr error
+		if enabled {
+			applyErr = SetVolumeCbtFlagsUtil(ctx, volumeManager, volumeID)
+		} else {
+			applyErr = ClearVolumeCbtFlagsUtil(ctx, volumeManager, volumeID)
+		}
+		if applyErr != nil {
+			log.Warnf("failed to set CBT %t for volume %s: %v", enabled, volumeID, applyErr)
+		} else {
+			log.Infof("Successfully set CBT %t for volume %s", enabled, volumeID)
+		}
+	}
+}
+
+// IsFVSVolumeHandle returns true if the supplied CSI volume handle was minted by
+// the vSAN FileVolumeService (FVS) workflow on the supervisor. FVS volume IDs are
+// formatted as "fv:<instance-namespace>:<filevolume-name>" (see FVSVolumeIDPrefix).
+//
+// This is the supervisor-side identification helper. The guest cluster cannot rely
+// on the volume handle (the supervisor-side volume id is opaque on the guest) and
+// must use IsFVSStorageClassName instead.
+func IsFVSVolumeHandle(volumeHandle string) bool {
+	return strings.HasPrefix(volumeHandle, FVSVolumeIDPrefix)
+}
+
+// ParseFVSVolumeHandle parses a CSI volume handle minted by the FVS workflow
+// (formatted as "fv:<instance-namespace>:<filevolume-name>", see FVSVolumeIDPrefix)
+// and returns the FileVolume CR's namespace and name. Returns an error if the
+// volume handle does not carry the FVS prefix or is malformed (missing namespace
+// or name component).
+func ParseFVSVolumeHandle(volumeHandle string) (namespace, name string, err error) {
+	if !IsFVSVolumeHandle(volumeHandle) {
+		return "", "", fmt.Errorf("volume handle %q is not an FVS volume handle (missing %q prefix)",
+			volumeHandle, FVSVolumeIDPrefix)
+	}
+	rest := strings.TrimPrefix(volumeHandle, FVSVolumeIDPrefix)
+	parts := strings.SplitN(rest, ":", 2)
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", fmt.Errorf("malformed FVS volume handle %q; expected %q<namespace>:<name>",
+			volumeHandle, FVSVolumeIDPrefix)
+	}
+	return parts[0], parts[1], nil
+}
+
+// IsFVSStorageClassName returns true if the supplied storage class name is one of
+// the vSAN file service storage classes that route provisioning through FVS on the
+// supervisor (StorageClassVsanFileServicePolicy or
+// StorageClassVsanFileServicePolicyLateBinding).
+//
+// This is the guest-cluster identification helper. The guest sees the supervisor
+// PVC name as the volume handle (no FVS prefix) so it must look at the storage
+// class to decide whether the volume is FVS-backed.
+func IsFVSStorageClassName(storageClassName string) bool {
+	switch storageClassName {
+	case StorageClassVsanFileServicePolicy,
+		StorageClassVsanFileServicePolicyLateBinding:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsFVSPersistentVolumeClaim returns true when the PVC's storage class is one
+// of the vSAN file service storage classes used for the new FileVolumeService
+// workflow (see IsFVSStorageClassName). Applies to guest or supervisor PVC
+// objects wherever the FVS storage class names are set.
+func IsFVSPersistentVolumeClaim(pvc *corev1.PersistentVolumeClaim) bool {
+	if pvc == nil || pvc.Spec.StorageClassName == nil {
+		return false
+	}
+	return IsFVSStorageClassName(*pvc.Spec.StorageClassName)
 }

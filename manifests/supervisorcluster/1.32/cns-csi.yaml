@@ -34,6 +34,9 @@ rules:
     resources: ["storageclasses"]
     verbs: ["get", "list", "watch", "patch"]
   - apiGroups: ["storage.k8s.io"]
+    resources: ["volumeattributesclasses"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["storage.k8s.io"]
     resources: ["csinodes"]
     verbs: ["get", "list", "watch", "create", "delete"]
   - apiGroups: [""]
@@ -46,8 +49,11 @@ rules:
     resources: ["volumeattachments/status"]
     verbs: ["patch"]
   - apiGroups: ["cns.vmware.com"]
-    resources: ["cnsvolumemetadatas", "cnsfileaccessconfigs", "cnsfileaccessconfigs/status"]
+    resources: ["cnsvolumemetadatas", "cnsfileaccessconfigs", "cnsfileaccessconfigs/status", "clusterstoragepolicyinfos", "clusterstoragepolicyinfos/status"]
     verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: ["cns.vmware.com"]
+    resources: ["clusterstoragepolicyinfos"]
+    verbs: ["create"]
   - apiGroups: ["cns.vmware.com"]
     resources: ["cnsnodevmattachments", "cnsnodevmbatchattachments", "cnsnodevmbatchattachments/status", "cnsnodevmattachments/status"]
     verbs: ["get", "list", "watch", "update", "patch"]
@@ -74,7 +80,7 @@ rules:
     verbs: ["get", "watch", "list", "delete", "update", "create"]
   - apiGroups: ["vmoperator.vmware.com"]
     resources: ["virtualmachines"]
-    verbs: ["get", "list"]
+    verbs: ["get", "list", "watch"]
   - apiGroups: ["vmware.com"]
     resources: ["virtualnetworks"]
     verbs: ["get"]
@@ -126,6 +132,15 @@ rules:
   - apiGroups: ["crd.nsx.vmware.com"]
     resources: ["networkinfos"]
     verbs: ["get", "watch", "list"]
+  - apiGroups: ["crd.nsx.vmware.com"]
+    resources: ["vpcnetworkconfigurations"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["fvs.vcf.broadcom.com"]
+    resources: ["filevolumes"]
+    verbs: ["get", "list", "watch", "create", "delete", "patch", "update"]
+  - apiGroups: ["fvs.vcf.broadcom.com"]
+    resources: ["filevolumeservices"]
+    verbs: ["get", "list", "watch"]
   - apiGroups: ["encryption.vmware.com"]
     resources: ["encryptionclasses"]
     verbs: ["get", "list", "watch"]
@@ -138,6 +153,9 @@ rules:
   - apiGroups: ["vmoperator.vmware.com"]
     resources: ["virtualmachinesnapshots"]
     verbs: ["get", "list", "patch", "update", "watch"]
+  - apiGroups: ["iaas.vmware.com"]
+    resources: ["capabilities"]
+    verbs: ["get", "list", "watch"]
 ---
 kind: ClusterRoleBinding
 apiVersion: rbac.authorization.k8s.io/v1
@@ -307,7 +325,7 @@ spec:
       priorityClassName: system-node-critical
       containers:
         - name: csi-provisioner
-          image: localhost:5000/vmware/csi-provisioner/csi-provisioner:v5.0.2_vmware.12
+          image: localhost:5000/vmware/csi-provisioner/csi-provisioner:v6.1.0_vmware.1
           args:
             - "--v=4"
             - "--timeout=300s"
@@ -347,8 +365,9 @@ spec:
             - name: socket-dir
               mountPath: /csi
         - name: csi-attacher
-          image: localhost:5000/vmware.io/csi-attacher:v4.7.0_vmware.1
+          image: localhost:5000/vmware.io/csi-attacher:v4.10.0_vmware.1
           args:
+            - "--reconcile-sync=5m"
             - "--v=4"
             - "--timeout=300s"
             - "--csi-address=$(ADDRESS)"
@@ -375,7 +394,7 @@ spec:
             - name: socket-dir
               mountPath: /csi
         - name: csi-resizer
-          image: localhost:5000/vmware/kubernetes-csi_external-resizer/kubernetes-csi_external-resizer:v1.12.0_vmware.1
+          image: localhost:5000/vmware/kubernetes-csi_external-resizer/kubernetes-csi_external-resizer:v2.1.0_vmware.1
           imagePullPolicy: IfNotPresent
           args:
             - --v=4
@@ -462,7 +481,7 @@ spec:
             - mountPath: /etc/vmware/wcp/tls/
               name: host-vmca
         - name: liveness-probe
-          image: localhost:5000/vmware.io/csi-livenessprobe:v2.14.0_vmware.1
+          image: localhost:5000/vmware.io/csi-livenessprobe:v2.17.0_vmware.1
           args:
             - "--csi-address=/csi/csi.sock"
           securityContext:
@@ -497,6 +516,8 @@ spec:
               value: "20"
             - name: WORKER_THREADS_NODEVM_BATCH_ATTACH
               value: "20"
+            - name: WORKER_THREADS_CLUSTER_STORAGE_POLICY_INFO
+              value: "4"
             - name: POD_POLL_INTERVAL_SECONDS
               value: "2"
             - name: POD_LISTENER_SERVICE_PORT
@@ -587,7 +608,6 @@ data:
   "file-volume": "true"
   "trigger-csi-fullsync": "false"
   "csi-sv-feature-states-replication": "true"
-  "fake-attach": "true"
   "improved-csi-idempotency": "true"
   "block-volume-snapshot": "true"
   "tkgs-ha": "true"
@@ -621,7 +641,7 @@ spec:
       protocol: TCP
   selector:
     app: vsphere-csi-controller
-  type: LoadBalancer
+  type: ClusterIP
 ---
 apiVersion: v1
 kind: Service

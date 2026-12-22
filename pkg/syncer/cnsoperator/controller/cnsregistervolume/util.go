@@ -78,6 +78,11 @@ func isDatastoreAccessibleToCluster(ctx context.Context, vc *vsphere.VirtualCent
 	return false
 }
 
+// getCandidateDatastoresInClusterFn is the function used to fetch datastores for
+// a cluster. It is a variable so that tests can substitute a fake implementation
+// without needing gomonkey.
+var getCandidateDatastoresInClusterFn = vsphere.GetCandidateDatastoresInCluster
+
 // isDatastoreAccessibleToAZClusters verifies if the datastoreUrl is accessible to
 // any of the az cluster for the given azClustersMap.
 func isDatastoreAccessibleToAZClusters(ctx context.Context, vc *vsphere.VirtualCenter,
@@ -85,7 +90,7 @@ func isDatastoreAccessibleToAZClusters(ctx context.Context, vc *vsphere.VirtualC
 	log := logger.GetLogger(ctx)
 	for _, clusterIDs := range azClustersMap {
 		for _, clusterID := range clusterIDs {
-			sharedDatastores, _, err := vsphere.GetCandidateDatastoresInCluster(ctx, vc, clusterID, false)
+			sharedDatastores, _, err := getCandidateDatastoresInClusterFn(ctx, vc, clusterID, false)
 			if err != nil {
 				log.Warnf("Failed to get candidate datastores for cluster: %s with err: %+v", clusterID, err)
 				continue
@@ -236,27 +241,33 @@ func getK8sStorageClassNameWithImmediateBindingModeForPolicy(ctx context.Context
 	}
 }
 
-// getPersistentVolumeSpec to create PV volume spec for the given input params.
-func getPersistentVolumeSpec(volumeName string, volumeID string, capacity int64,
+// getPersistentVolumeSpec creates a PV spec for the given params. Caller supplies capacity
+// (e.g. from PVC request for DataSourceRef, or from backend capacity).
+func getPersistentVolumeSpec(volumeName string, volumeID string, capacity resource.Quantity,
 	accessMode v1.PersistentVolumeAccessMode, volumeMode v1.PersistentVolumeMode, scName string,
-	claimRef *v1.ObjectReference) *v1.PersistentVolume {
-	capacityInMb := strconv.FormatInt(capacity, 10) + "Mi"
+	claimRef *v1.ObjectReference, crNamespace string, crName string) *v1.PersistentVolume {
+	// Add labels for PV identification and direct lookup
+	labels := make(map[string]string)
+	labels[labelCnsRegisterVolumeCreatedBy] = labelCnsRegisterVolumeCreatedByValue
+	labels[labelCnsRegisterVolumeCRNamespace] = crNamespace
+	labels[labelCnsRegisterVolumeCRName] = crName
+
 	pv := &v1.PersistentVolume{
 		TypeMeta: metav1.TypeMeta{},
 		ObjectMeta: metav1.ObjectMeta{
-			Name: volumeName,
+			Name:   volumeName,
+			Labels: labels,
 		},
 		Spec: v1.PersistentVolumeSpec{
 			PersistentVolumeReclaimPolicy: v1.PersistentVolumeReclaimDelete,
 			Capacity: v1.ResourceList{
-				v1.ResourceName(v1.ResourceStorage): resource.MustParse(capacityInMb),
+				v1.ResourceName(v1.ResourceStorage): capacity,
 			},
 			PersistentVolumeSource: v1.PersistentVolumeSource{
 				CSI: &v1.CSIPersistentVolumeSource{
 					Driver:       cnsoperatortypes.VSphereCSIDriverName,
 					VolumeHandle: volumeID,
 					ReadOnly:     false,
-					FSType:       "ext4",
 				},
 			},
 			AccessModes: []v1.PersistentVolumeAccessMode{
@@ -274,6 +285,11 @@ func getPersistentVolumeSpec(volumeName string, volumeID string, capacity int64,
 		volumeMode = v1.PersistentVolumeFilesystem
 	}
 	pv.Spec.VolumeMode = &volumeMode
+
+	// FStype should be set only when volumeMode for PVC is FileSystem.
+	if *pv.Spec.VolumeMode == v1.PersistentVolumeFilesystem {
+		pv.Spec.PersistentVolumeSource.CSI.FSType = "ext4"
+	}
 
 	annotations := make(map[string]string)
 	annotations["pv.kubernetes.io/provisioned-by"] = cnsoperatortypes.VSphereCSIDriverName

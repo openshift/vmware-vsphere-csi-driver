@@ -438,12 +438,21 @@ func (r *ReconcileCnsFileAccessConfig) Reconcile(ctx context.Context,
 			return reconcile.Result{RequeueAfter: timeout}, nil
 		}
 
-		// Query volume.
+		// Early validation: Check if volume is file volume using volume ID prefix pattern.
+		// File volumes have "file:" prefix, allowing early rejection of non-file volumes.
+		const FileVolumePrefix = "file:"
+		if !strings.HasPrefix(volumeID, FileVolumePrefix) {
+			msg := fmt.Sprintf("CNS Volume: %s is not a file volume (missing file: prefix)", volumeID)
+			err = logger.LogNewError(log, msg)
+			setInstanceError(ctx, r, instance, msg)
+			return reconcile.Result{RequeueAfter: timeout}, reconcile.TerminalError(err)
+		}
+
+		// Query volume for backing object details (needed for access point configuration).
 		log.Debugf("Querying volume: %s for CnsFileAccessConfig request with name: %q on namespace: %q",
 			volumeID, instance.Name, instance.Namespace)
 		querySelection := cnstypes.CnsQuerySelection{
 			Names: []string{
-				string(cnstypes.QuerySelectionNameTypeVolumeType),
 				string(cnstypes.QuerySelectionNameTypeBackingObjectDetails),
 			},
 		}
@@ -461,12 +470,7 @@ func (r *ReconcileCnsFileAccessConfig) Reconcile(ctx context.Context,
 			return reconcile.Result{RequeueAfter: timeout}, nil
 		}
 
-		if volume.VolumeType != string(cnstypes.CnsVolumeTypeFile) {
-			msg := fmt.Sprintf("CNS Volume: %s is not RWX volume", volumeID)
-			err = logger.LogNewError(log, msg)
-			setInstanceError(ctx, r, instance, msg)
-			return reconcile.Result{RequeueAfter: timeout}, reconcile.TerminalError(err)
-		}
+		// Volume type is guaranteed to be file volume due to prefix validation above
 		vSANFileBackingDetails := volume.BackingObjectDetails.(*cnstypes.CnsVsanFileShareBackingDetails)
 		accessPoints := make(map[string]string)
 		for _, kv := range vSANFileBackingDetails.AccessPoints {
@@ -764,6 +768,9 @@ func (r *ReconcileCnsFileAccessConfig) configureVolumeACLs(ctx context.Context,
 // getVMExternalIP helps to fetch the external facing IP for a given TKG VM.
 func (r *ReconcileCnsFileAccessConfig) getVMExternalIP(ctx context.Context,
 	vm *vmoperatortypes.VirtualMachine) (string, error) {
+	if commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.SupportsPerNamespaceNetworkProviders) {
+		return r.getVMExternalIPFromNetworkSettings(ctx, vm)
+	}
 	log := logger.GetLogger(ctx)
 	networkProvider, err := util.GetNetworkProvider(ctx)
 	if err != nil {
@@ -794,7 +801,21 @@ func (r *ReconcileCnsFileAccessConfig) getVMExternalIP(ctx context.Context,
 	}
 
 	tkgVMIP, err := util.GetTKGVMIP(ctx, r.vmOperatorClient,
-		r.dynamicClient, vm.Namespace, vm.Name, networkProvider)
+		r.dynamicClient, vm.Namespace, vm.Name, networkProvider, false)
+	if err != nil {
+		return "", logger.LogNewErrorf(log, "Failed to get external facing IP address for VM %q/%q. Err: %+v",
+			vm.Namespace, vm.Name, err)
+	}
+	log.Infof("Found tkg VMIP %q for VM %q in namespace %q", tkgVMIP, vm.Name, vm.Namespace)
+	return tkgVMIP, nil
+}
+
+// getVMExternalIPFromNetworkSettings resolves the VM IP when per-namespace NetworkSettings is used.
+func (r *ReconcileCnsFileAccessConfig) getVMExternalIPFromNetworkSettings(ctx context.Context,
+	vm *vmoperatortypes.VirtualMachine) (string, error) {
+	log := logger.GetLogger(ctx)
+	tkgVMIP, err := util.GetTKGVMIPFromNetworkSettings(ctx, r.vmOperatorClient, r.dynamicClient,
+		vm.Namespace, vm.Name)
 	if err != nil {
 		return "", logger.LogNewErrorf(log, "Failed to get external facing IP address for VM %q/%q. Err: %+v",
 			vm.Namespace, vm.Name, err)

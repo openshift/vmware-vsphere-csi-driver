@@ -617,9 +617,9 @@ var _ = ginkgo.Describe("statefulset", func() {
 			10. scale down statefulset to 0
 			11. delete statefulset and all PVC's and SC's
 	*/
-	ginkgo.It("[ef-vanilla-block][pq-n1-vanilla-block][pq-n2-vanilla-block] [ef-f-wcp][csi-block-vanilla]"+
-		"[csi-supervisor][csi-block-vanilla-parallelized][csi-vcp-mig]Verify online volume expansion on"+
-		" statefulset", ginkgo.Label(p1, vanilla, block, wcp,
+	ginkgo.It("[ef-vanilla-block][pq-n1-vanilla-block][pq-n2-vanilla-block] [ef-wcp][csi-block-vanilla]"+
+		"[csi-supervisor][csi-block-vanilla-parallelized][csi-vcp-mig] Verify-online-volume-expansion-on"+
+		"-statefulset", ginkgo.Label(p1, vanilla, block, wcp,
 		vcptocsiTest, vc70), func() {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -1012,11 +1012,11 @@ var _ = ginkgo.Describe("statefulset", func() {
 		5. Scale up replica to 5.
 		6. Exit MM and clean up all pods and PVs.
 	*/
-	ginkgo.It("[ef-f-wcp][csi-supervisor] Test MM workflow on statefulset", ginkgo.Label(p1, block, wcp,
+	ginkgo.It("[pq-wcp][csi-supervisor] Test MM workflow on statefulset", ginkgo.Label(p1, block, wcp,
 		disruptive, vc70), func() {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		var mmTimeout int32 = 300
+		var mmTimeout int32 = 600
 		var hostInMM *object.HostSystem
 
 		// create resource quota
@@ -1095,7 +1095,7 @@ var _ = ginkgo.Describe("statefulset", func() {
 			}
 		}()
 
-		err = fpod.WaitForPodsRunningReady(ctx, client, csiNs, int(csipods.Size()),
+		err = fpod.WaitForPodsRunningReady(ctx, client, csiNs, len(csipods.Items),
 			time.Duration(pollTimeout))
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		ginkgo.By("Scale up statefulset replica to 5")

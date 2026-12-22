@@ -49,6 +49,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"k8s.io/client-go/dynamic"
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 
 	cnsoperatorapis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
@@ -72,7 +73,8 @@ var (
 	// Keys are strings representing namespace + PVC name.
 	// Values are individual sync.Mutex locks that need to be held
 	// to make updates to the PVC on the API server.
-	VolumeLock *sync.Map
+	VolumeLock            *sync.Map
+	isCSIBackupAPIEnabled bool
 )
 
 const (
@@ -138,25 +140,42 @@ func Add(mgr manager.Manager, clusterFlavor cnstypes.CnsClusterFlavor,
 
 	cnsOperatorClient, err := k8s.NewClientForGroup(ctx, restClientConfig, "cns.vmware.com")
 	if err != nil {
-		msg := fmt.Sprintf("Failed to initialize vmOperatorClient. Error: %+v", err)
+		msg := fmt.Sprintf("Failed to initialize cnsOperatorClient. Error: %+v", err)
 		log.Error(msg)
 		return err
 	}
 
+	// If the capability gets enabled at a later point, then container
+	// will be restarted and this value will be reinitialized.
+	isCSIBackupAPIEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.CSI_Backup_API)
+
+	var cbtDynClient dynamic.Interface
+	if isCSIBackupAPIEnabled {
+		dyn, err := dynamic.NewForConfig(restClientConfig)
+		if err != nil {
+			log.Errorf("Creating dynamic client for CBT lookup failed. Err: %v", err)
+			return err
+		}
+		cbtDynClient = dyn
+	}
+
 	recorder := eventBroadcaster.NewRecorder(scheme.Scheme, v1.EventSource{Component: cnsoperatorapis.GroupName})
-	return add(mgr, newReconciler(mgr, configInfo, volumeManager, vmOperatorClient, cnsOperatorClient, recorder))
+	return add(mgr, newReconciler(mgr, configInfo, volumeManager, vmOperatorClient, cnsOperatorClient,
+		recorder, cbtDynClient))
 }
 
 func newReconciler(mgr manager.Manager, configInfo *config.ConfigurationInfo,
 	volumeManager volumes.Manager, vmOperatorClient client.Client,
 	cnsOperatorClient client.Client,
-	recorder record.EventRecorder) reconcile.Reconciler {
+	recorder record.EventRecorder, cbtDynamicClient dynamic.Interface) reconcile.Reconciler {
 	return &Reconciler{client: mgr.GetClient(),
 		scheme:     mgr.GetScheme(),
 		configInfo: *configInfo, volumeManager: volumeManager,
 		vmOperatorClient:  vmOperatorClient,
 		cnsOperatorClient: cnsOperatorClient,
-		recorder:          recorder, instanceLock: sync.Map{}}
+		recorder:          recorder,
+		cbtDynamicClient:  cbtDynamicClient,
+		instanceLock:      sync.Map{}}
 }
 
 // add adds this package's controller to the provided manager.
@@ -195,6 +214,9 @@ type Reconciler struct {
 	vmOperatorClient  client.Client
 	cnsOperatorClient client.Client
 	recorder          record.EventRecorder
+	// cbtDynamicClient is set when isCSIBackupAPIEnabled (CSI_Backup_API FSS on); used for
+	// namespace-scoped CBTConfig lookups before batch attach.
+	cbtDynamicClient dynamic.Interface
 	// instanceLock to ensure that for an instance we have only
 	// one reconciliation at a time.
 	instanceLock sync.Map
@@ -306,27 +328,7 @@ func (r *Reconciler) Reconcile(ctx context.Context,
 	if instance.DeletionTimestamp != nil && vm == nil {
 		log.Infof("Instance %s is being deleted and VM object is also deleted from VC", request.NamespacedName.String())
 
-		pvcsInSpecAndStatus := getPvcsFromSpecAndStatus(ctx, instance)
-
-		// For every PVC mentioned in instance.Spec and in instance.Status, remove finalizer from it.
-		// It is important to remove the finalizer from PVCs in instance.Status also as it is possible
-		// that someone removes the PVC from spec after trriggering deletion of VM.
-		for pvcName, volumeName := range pvcsInSpecAndStatus {
-			err := removePvcFinalizer(ctx, r.client, k8sClient, r.cnsOperatorClient,
-				pvcName, instance.Namespace,
-				instance.Spec.InstanceUUID)
-			if err != nil {
-				updateInstanceVolumeStatus(ctx, instance, volumeName, pvcName, "", "", err,
-					v1alpha1.ConditionDetached, v1alpha1.ReasonDetachFailed)
-				log.Errorf("failed to remove finalizer from PVC %s. Err: %s", pvcName, err)
-				return r.completeReconciliationWithError(batchAttachCtx, instance, request.NamespacedName, timeout, err)
-			} else {
-				updateInstanceVolumeStatus(ctx, instance, volumeName, pvcName, "", "", err,
-					v1alpha1.ConditionDetached, "")
-			}
-		}
-
-		patchErr := removeFinalizerFromCRDInstance(batchAttachCtx, instance, r.client)
+		patchErr := removeFinalizerFromCRDInstance(batchAttachCtx, instance, r.client, k8sClient, r.cnsOperatorClient)
 		if patchErr != nil {
 			log.Errorf("failed to update CnsNodeVMBatchAttachment %s. Err: %s", instance.Name, patchErr)
 			return r.completeReconciliationWithError(batchAttachCtx, instance, request.NamespacedName, timeout, patchErr)
@@ -360,7 +362,7 @@ func (r *Reconciler) Reconcile(ctx context.Context,
 		err := r.reconcileInstanceWithoutDeletionTimestamp(batchAttachCtx, k8sClient, instance, volumesToDetach,
 			volumesToAttach, vm)
 		if err != nil {
-			log.Errorf("failed to reconile instance %s. Err: %s", request.NamespacedName.String(), err)
+			log.Errorf("failed to reconcile instance %s. Err: %s", request.NamespacedName.String(), err)
 			return r.completeReconciliationWithError(batchAttachCtx, instance, request.NamespacedName, timeout, err)
 		}
 		return r.completeReconciliationWithSuccess(batchAttachCtx, instance, request.NamespacedName, timeout)
@@ -399,7 +401,7 @@ func (r *Reconciler) reconcileInstanceWithDeletionTimestamp(ctx context.Context,
 	}
 
 	// CR is being deleted and all volumes were detached successfully.
-	return removeFinalizerFromCRDInstance(ctx, instance, r.client)
+	return removeFinalizerFromCRDInstance(ctx, instance, r.client, k8sClient, r.cnsOperatorClient)
 }
 
 // reconcileInstanceWithoutDeletionTimestamp calls CNS batch attach for all volumes in instance spec
@@ -536,6 +538,19 @@ func (r *Reconciler) processBatchAttach(ctx context.Context, k8sClient kubernete
 		return nil
 	}
 
+	// Validate if the VM is present in the same namespace as the batchattach instance/volumes.
+	// This is to prevent any cross namespace attacks.
+	isPresentInSameNamespace, err := isVmInSameNamespace(ctx, r.vmOperatorClient, instance.Spec.InstanceUUID,
+		instance.Namespace)
+	if err != nil {
+		return err
+	}
+
+	if !isPresentInSameNamespace {
+		return fmt.Errorf("failed to find VM with instance UUID %s in namespace %s", instance.Spec.InstanceUUID,
+			instance.Namespace)
+	}
+
 	// Construct batch attach request
 	pvcsInAttachList, volumeIdsInAttachList, batchAttachRequest, err := constructBatchAttachRequest(ctx,
 		volumesToAttach, instance)
@@ -544,10 +559,21 @@ func (r *Reconciler) processBatchAttach(ctx context.Context, k8sClient kubernete
 		return err
 	}
 
+	// Manage CBT for each volume before batch attach.
+	batchVolumeIDs := make([]string, 0, len(batchAttachRequest))
+	for _, req := range batchAttachRequest {
+		batchVolumeIDs = append(batchVolumeIDs, req.VolumeID)
+	}
+
+	if isCSIBackupAPIEnabled && r.cbtDynamicClient != nil {
+		common.SyncVolumeCBTState(ctx, r.cbtDynamicClient, instance.Namespace,
+			r.volumeManager, batchVolumeIDs...)
+	}
+
 	// Call CNS AttachVolume
 	batchAttachResult, faultType, attachErr := r.volumeManager.BatchAttachVolumes(ctx, vm, batchAttachRequest)
 	if attachErr != nil {
-		log.Errorf("failed to attach all volumes. Fault: %s Err: %s", faultType, attachErr)
+		log.Errorf("failed to attach all volumes. Fault: %s", faultType)
 	} else {
 		log.Infof("Successfully attached all volumes")
 	}
@@ -597,6 +623,8 @@ func recordEvent(ctx context.Context, r *Reconciler,
 		Name:      instance.Name,
 		Namespace: instance.Namespace,
 	}
+
+	log.Infof("Event type %s", eventtype)
 	switch eventtype {
 	case v1.EventTypeWarning:
 		// Double backOff duration.
@@ -605,14 +633,12 @@ func recordEvent(ctx context.Context, r *Reconciler,
 			cnsoperatortypes.MaxBackOffDurationForReconciler)
 		backOffDurationMapMutex.Unlock()
 		r.recorder.Event(instance, v1.EventTypeWarning, "NodeVmBatchAttachFailed", msg)
-		log.Error(msg)
 	case v1.EventTypeNormal:
 		// Reset backOff duration to one second.
 		backOffDurationMapMutex.Lock()
 		backOffDuration[namespacedName] = time.Second
 		backOffDurationMapMutex.Unlock()
 		r.recorder.Event(instance, v1.EventTypeNormal, "NodeVmBatchAttachSucceeded", msg)
-		log.Info(msg)
 	}
 }
 
@@ -622,7 +648,6 @@ func (r *Reconciler) completeReconciliationWithSuccess(ctx context.Context, inst
 	log := logger.GetLogger(ctx)
 
 	conditions.MarkTrue(instance, v1alpha1.ConditionReady)
-	instance.Status.Error = ""
 
 	updateErr := updateInstanceStatus(ctx, r.client, instance)
 	if updateErr != nil {
@@ -648,7 +673,6 @@ func (r *Reconciler) completeReconciliationWithError(ctx context.Context, instan
 
 	trimmedError := trimMessage(err)
 	conditions.MarkError(instance, v1alpha1.ConditionReady, v1alpha1.ReasonFailed, trimmedError)
-	instance.Status.Error = err.Error()
 
 	updateErr := updateInstanceStatus(ctx, r.client, instance)
 	if updateErr != nil {

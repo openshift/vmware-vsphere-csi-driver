@@ -41,6 +41,7 @@ import (
 	volumes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/utils"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
 	k8s "sigs.k8s.io/vsphere-csi-driver/v3/pkg/kubernetes"
@@ -53,6 +54,10 @@ import (
 var (
 	GetVMFromVcenter = cnsoperatorutil.GetVMFromVcenter
 	attachedVmPrefix = "cns.vmware.com/usedby-vm-"
+
+	// removePvcFinalizerFn is a package-level function variable so tests can
+	// inject a fake implementation without architecture-specific monkey patching.
+	removePvcFinalizerFn = removePvcFinalizer
 )
 
 const (
@@ -87,12 +92,48 @@ func trimMessage(err error) error {
 	return err
 }
 
+// removePvcProtectionFinalizersForTrackedPVCs walks every PVC named in the batch attachment
+// spec and status (see getPvcsFromSpecAndStatus). For each, it calls removePvcFinalizer, which
+// handles missing PVCs (NotFound) and whether cns.vmware.com/pvc-protection is present.
+// Volume status is updated to detached on success or detach-failed on error.
+func removePvcProtectionFinalizersForTrackedPVCs(ctx context.Context,
+	instance *v1alpha1.CnsNodeVMBatchAttachment,
+	c client.Client,
+	k8sClient kubernetes.Interface,
+	cnsOperatorClient client.Client) error {
+	log := logger.GetLogger(ctx)
+
+	for pvcName, volumeName := range getPvcsFromSpecAndStatus(ctx, instance) {
+		err := removePvcFinalizerFn(ctx, c, k8sClient, cnsOperatorClient,
+			pvcName, instance.Namespace, instance.Spec.InstanceUUID)
+		if err != nil {
+			updateInstanceVolumeStatus(ctx, instance, volumeName, pvcName, "", "", err,
+				v1alpha1.ConditionDetached, v1alpha1.ReasonDetachFailed)
+			log.Errorf("failed to remove protection finalizer from PVC %s before removing batch attachment finalizer: %v",
+				pvcName, err)
+			return err
+		}
+		updateInstanceVolumeStatus(ctx, instance, volumeName, pvcName, "", "", nil,
+			v1alpha1.ConditionDetached, "")
+	}
+	return nil
+}
+
 // removeFinalizerFromCRDInstance will remove the CNS Finalizer, cns.vmware.com,
-// from a given nodevmbatchattachment instance.
+// from a given nodevmbatchattachment instance only after attempting to clear
+// cns.vmware.com/pvc-protection from every PVC listed in spec and status.
 func removeFinalizerFromCRDInstance(ctx context.Context,
 	instance *v1alpha1.CnsNodeVMBatchAttachment,
-	c client.Client) error {
+	c client.Client,
+	k8sClient kubernetes.Interface,
+	cnsOperatorClient client.Client) error {
 	log := logger.GetLogger(ctx)
+
+	// First ensure that none of the PVCs have CNS PVC protection finalizer.
+	if err := removePvcProtectionFinalizersForTrackedPVCs(ctx, instance, c, k8sClient, cnsOperatorClient); err != nil {
+		return err
+	}
+
 	finalizersOnInstance := instance.Finalizers
 	for i, finalizer := range instance.Finalizers {
 		if finalizer == cnsoperatortypes.CNSFinalizer {
@@ -151,8 +192,22 @@ func getVolumesToDetachFromInstance(ctx context.Context,
 			// This check is required only for RWO volumes because before 9.1 we never supported RWX block volumes.
 			// If an RWO PVC does not have usedby-vm annotation,
 			// it means that it wasn't attached via the CnsNodeVMBatchAttachment CR.
-			// So this PVC should not be detached by CnsNodeVMNBatchAttach CR either.
-			if !isSharedPvc(*pvcObj) && !pvcHasUsedByAnnotaion(ctx, pvcObj) {
+			// So this PVC should not be detached by CnsNodeVMBatchAttach CR either.
+			//
+			// Note that this condition is applicable only when the PVC has the CNS PVC finalizer.
+			// This is required to avoid the case where a PVC was attached via batch attach but reconciler failed to add
+			// used-by annotation (and hence the CNS finalizer also). If a PVC was attached via the old CNSNodeVMAttachment,
+			// it will definitely have the CNS finalizer as after 9.1, we do not continue attach via the old CR.
+			//
+			// Example of a situation we are trying to avoid with this check:
+			// Let's say a PVC was attached to a VM with batchattach. However, at the time of adding usedby annotation and
+			// CNS finalizer, some error occurred.
+			// Before the next reconciliation kicks in, devops user goes and quickly detaches and re-attaches this PVC to the VM
+			// but with a different unit number.
+			// In this case, the PVC must get detached first and then re-attached. Batch attach should not skip detaching the PVC
+			// just because it does not have the used-by annotaion.
+			if !isSharedPvc(*pvcObj) && !pvcHasUsedByAnnotaion(ctx, pvcObj) &&
+				controllerutil.ContainsFinalizer(pvcObj, cnsoperatortypes.CNSPvcFinalizer) {
 				log.Debugf("PVC %s does not have usedby-vm annotation. PVC not attached via CnsNodeVMBatchAttachment.", pvcName)
 				continue
 			}
@@ -161,6 +216,20 @@ func getVolumesToDetachFromInstance(ctx context.Context,
 	}
 	log.Infof("Obtained volumes to detach %+v for instance %s", pvcsToDetach, instance.Name)
 	return pvcsToDetach, nil
+}
+
+// isConditionFailed returns true if the given condition type has status set to False.
+func isConditionFailed(conditionType string, conds []metav1.Condition) bool {
+	if conds == nil {
+		return true
+	}
+
+	for _, cond := range conds {
+		if cond.Type == conditionType {
+			return cond.Status == metav1.ConditionFalse
+		}
+	}
+	return false
 }
 
 // getVolumesToAttach adds those PVCs to attach list which satisfy either of the following:
@@ -182,9 +251,9 @@ func getVolumesToAttach(ctx context.Context,
 	pvcsInStatus := make(map[string]bool)
 	for _, volumeStatus := range instance.Status.VolumeStatus {
 		pvcsInStatus[volumeStatus.PersistentVolumeClaim.ClaimName] = false
-		if volumeStatus.PersistentVolumeClaim.Error != "" {
-			pvcsInStatus[volumeStatus.PersistentVolumeClaim.ClaimName] = true
-		}
+		attachedConditionType := string(v1alpha1.ConditionAttached)
+		pvcsInStatus[volumeStatus.PersistentVolumeClaim.ClaimName] = isConditionFailed(attachedConditionType,
+			volumeStatus.PersistentVolumeClaim.Conditions)
 	}
 
 	// Find volumes to pvcsToAttach list here.
@@ -199,16 +268,12 @@ func getVolumesToAttach(ctx context.Context,
 
 		attachedFcdIDBacking, found := attachedFCDs[volumeIDForPVC]
 		if !found {
-			log.Infof("PVC %s not attached to VM. Adding it to volumesToAttach list",
-				pvc.PersistentVolumeClaim.ClaimName)
 			// If PVC is present in instance spec but is not attached to the VM, then add it to PVCs to attach list.
 			pvcsToAttach[pvc.PersistentVolumeClaim.ClaimName] = volumeIDForPVC
 		} else if *pvc.PersistentVolumeClaim.ControllerKey != attachedFcdIDBacking.ControllerKey ||
 			*pvc.PersistentVolumeClaim.UnitNumber != attachedFcdIDBacking.UnitNumber ||
 			string(pvc.PersistentVolumeClaim.SharingMode) != attachedFcdIDBacking.SharingMode ||
 			string(pvc.PersistentVolumeClaim.DiskMode) != attachedFcdIDBacking.DiskMode {
-			log.Infof("PVC %s is attached to VM but its backing has changed. Adding it to volumesToAttach list",
-				pvc.PersistentVolumeClaim.ClaimName)
 			// If PVC is already attached to VM, but its device backing has changed, then add it to PVCs to attach list,
 			// as it needs to be re-attached with new details.
 			// This volume will first be added to detach list so that it can be detached and then it will be
@@ -398,7 +463,7 @@ func deleteVolumeFromStatus(pvc string, instance *v1alpha1.CnsNodeVMBatchAttachm
 
 // getVolumeMetadataMaps returns the volumes in instance spec.
 // It returns three maps:
-// 1. volumeID to PVC name
+// 1. volumeID to FCD backing details
 // 2. VolumeName to PVC name
 // 3. PVC name to volumeID
 func getVolumeMetadataMaps(ctx context.Context,
@@ -466,56 +531,53 @@ func listAttachedFcdsForVM(ctx context.Context,
 		return attachedFCDs, nil
 	}
 	for _, device := range vmDevices {
-		if vmDevices.TypeName(device) == "VirtualDisk" {
-			virtualDisk, virtualDiskExists := device.(*vimtypes.VirtualDisk)
-			if !virtualDiskExists {
-				continue
-			}
-			if virtualDisk.VDiskId == nil {
-				log.Debugf("failed to obtain virtual disk for device %+v", device)
-				continue
-			}
-
-			// If the given volumeID does not exist in K8s cluster,
-			// do not add it to attachedFCDs list because it is not being consumed
-			// by any PVC.
-			_, _, existsOnK8s := commonco.ContainerOrchestratorUtility.GetPVCNameFromCSIVolumeID(virtualDisk.VDiskId.Id)
-			if !existsOnK8s {
-				continue
-			}
-
-			device := virtualDisk.GetVirtualDevice()
-
-			controllerKey := device.ControllerKey
-
-			unitNumber := int32(-1)
-			if device.UnitNumber != nil {
-				unitNumber = *device.UnitNumber
-			}
-
-			var diskMode, sharingMode string
-			if backing, ok := virtualDisk.Backing.(*vimtypes.VirtualDiskFlatVer2BackingInfo); ok {
-				diskMode = backing.DiskMode
-				sharingMode = backing.Sharing
-			} else {
-				log.Debugf("failed to get diskMode and sharingMode for virtual disk")
-			}
-
-			log.Debugf("Adding volume with ID %s to attachedFCDs list", virtualDisk.VDiskId.Id)
-			attachedFCDs[virtualDisk.VDiskId.Id] = FCDBackingDetails{
-				ControllerKey: controllerKey,
-				UnitNumber:    unitNumber,
-				SharingMode:   sharingMode,
-				DiskMode:      diskMode}
+		virtualDisk, virtualDiskExists := device.(*vimtypes.VirtualDisk)
+		if !virtualDiskExists {
+			continue
 		}
+		if virtualDisk.VDiskId == nil {
+			log.Debugf("failed to obtain virtual disk for device %+v", device)
+			continue
+		}
+
+		// If the given volumeID does not exist in K8s cluster,
+		// do not add it to attachedFCDs list because it is not being consumed
+		// by any PVC.
+		_, _, existsOnK8s := commonco.ContainerOrchestratorUtility.GetPVCNameFromCSIVolumeID(virtualDisk.VDiskId.Id)
+		if !existsOnK8s {
+			continue
+		}
+
+		device := virtualDisk.GetVirtualDevice()
+
+		controllerKey := device.ControllerKey
+
+		unitNumber := int32(-1)
+		if device.UnitNumber != nil {
+			unitNumber = *device.UnitNumber
+		}
+
+		var diskMode, sharingMode string
+		if backing, ok := virtualDisk.Backing.(*vimtypes.VirtualDiskFlatVer2BackingInfo); ok {
+			diskMode = backing.DiskMode
+			sharingMode = backing.Sharing
+		} else {
+			log.Debugf("failed to get diskMode and sharingMode for virtual disk")
+		}
+
+		log.Debugf("Adding volume with ID %s to attachedFCDs list", virtualDisk.VDiskId.Id)
+		attachedFCDs[virtualDisk.VDiskId.Id] = FCDBackingDetails{
+			ControllerKey: controllerKey,
+			UnitNumber:    unitNumber,
+			SharingMode:   sharingMode,
+			DiskMode:      diskMode}
 
 	}
 	return attachedFCDs, nil
 }
 
-// constructBatchAttachRequest goes through all volumes in instance spec and
+// constructBatchAttachRequest goes through all volumes in volumes to attach list and
 // constructs the batchAttach request for each of them.
-// It also validates each of the requests to make sure user input is correct.
 func constructBatchAttachRequest(ctx context.Context,
 	volumesToAttach map[string]string,
 	instance *v1alpha1.CnsNodeVMBatchAttachment) (pvcsInSpec map[string]string,
@@ -918,7 +980,7 @@ func removePvcFinalizer(ctx context.Context, patchClient client.Client,
 		client.MatchingLabels{common.PvcUIDLabelKey: string(pvc.UID)},
 	)
 	if err != nil {
-		log.Errorf("failed to verify if the PVC is attached via CnsNodeVMAttachment")
+		log.Errorf("failed to verify if the PVC %s is attached via CnsNodeVMAttachment", pvc.Name)
 		return err
 	}
 
@@ -927,7 +989,7 @@ func removePvcFinalizer(ctx context.Context, patchClient client.Client,
 		return nil
 	}
 
-	log.Infof("VM %s was the last attached VM for the PVC %s. Finalizer %s can be safely removed fromt the PVC",
+	log.Infof("VM %s was the last attached VM for the PVC %s. Finalizer %s can be safely removed from the PVC",
 		vmInstanceUUID, pvcName, cnsoperatortypes.CNSPvcFinalizer)
 
 	if !controllerutil.ContainsFinalizer(pvc, cnsoperatortypes.CNSPvcFinalizer) {
@@ -991,12 +1053,8 @@ func updateInstanceVolumeStatusByPvc(
 		// Apply condition
 		if trimmedError != nil {
 			conditions.MarkError(&volumeStatus.PersistentVolumeClaim, conditionType, reason, trimmedError)
-			volumeStatus.PersistentVolumeClaim.Error = trimmedError.Error()
-			volumeStatus.PersistentVolumeClaim.Attached = false
 		} else {
 			conditions.MarkTrue(&volumeStatus.PersistentVolumeClaim, conditionType)
-			volumeStatus.PersistentVolumeClaim.Error = ""
-			volumeStatus.PersistentVolumeClaim.Attached = true
 		}
 
 		instance.Status.VolumeStatus[i] = volumeStatus
@@ -1037,12 +1095,8 @@ func updateInstanceVolumeStatusByVolumeName(
 		// Apply condition
 		if trimmedError != nil {
 			conditions.MarkError(&volumeStatus.PersistentVolumeClaim, conditionType, reason, trimmedError)
-			volumeStatus.PersistentVolumeClaim.Error = trimmedError.Error()
-			volumeStatus.PersistentVolumeClaim.Attached = false
 		} else {
 			conditions.MarkTrue(&volumeStatus.PersistentVolumeClaim, conditionType)
-			volumeStatus.PersistentVolumeClaim.Error = ""
-			volumeStatus.PersistentVolumeClaim.Attached = true
 		}
 
 		instance.Status.VolumeStatus[i] = volumeStatus
@@ -1063,12 +1117,8 @@ func updateInstanceVolumeStatusByVolumeName(
 
 	if trimmedError != nil {
 		conditions.MarkError(&newVolumeStatus.PersistentVolumeClaim, conditionType, reason, trimmedError)
-		newVolumeStatus.PersistentVolumeClaim.Error = trimmedError.Error()
-		newVolumeStatus.PersistentVolumeClaim.Attached = false
 	} else {
 		conditions.MarkTrue(&newVolumeStatus.PersistentVolumeClaim, conditionType)
-		newVolumeStatus.PersistentVolumeClaim.Error = ""
-		newVolumeStatus.PersistentVolumeClaim.Attached = true
 	}
 
 	instance.Status.VolumeStatus = append(instance.Status.VolumeStatus, newVolumeStatus)
@@ -1097,4 +1147,29 @@ func updateInstanceVolumeStatus(
 	// and hence there is no way to know its volumeName.
 	updateInstanceVolumeStatusByPvc(ctx, instance, volumeName, pvc, volumeID, diskUUID,
 		trimmedError, conditionType, reason)
+}
+
+// isVmInSameNamespace checks whether the VM with the given instanceUUID is in the
+// same namespace as the batchattach instance and the PVCs.
+func isVmInSameNamespace(ctx context.Context, vmOperatorClient client.Client,
+	instanceUUID string, namespace string) (bool, error) {
+	log := logger.GetLogger(ctx)
+	vmList, err := utils.ListVirtualMachines(ctx, vmOperatorClient, namespace)
+	if err != nil {
+		msg := fmt.Sprintf("failed to list virtualmachines with error: %+v", err)
+		log.Error(msg)
+		return false, err
+	}
+	for _, vmInstance := range vmList.Items {
+		if vmInstance.Status.InstanceUUID == instanceUUID {
+			msg := fmt.Sprintf("VM CR with instance UUID: %s found in namespace: %s",
+				instanceUUID, namespace)
+			log.Info(msg)
+			return true, nil
+		}
+	}
+	msg := fmt.Sprintf("VM CR with InstanceUUID: %s not found in namespace: %s",
+		instanceUUID, namespace)
+	log.Info(msg)
+	return false, nil
 }

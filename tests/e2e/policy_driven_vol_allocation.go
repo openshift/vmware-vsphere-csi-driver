@@ -114,6 +114,10 @@ var _ = ginkgo.Describe("[vol-allocation] Policy driven volume space allocation 
 		} else {
 			pandoraSyncWaitTime = defaultPandoraSyncWaitTime
 		}
+		if guestCluster {
+			svcClient, svNamespace := getSvcClientAndNamespace()
+			setResourceQuota(svcClient, svNamespace, rqLimit)
+		}
 	})
 
 	ginkgo.AfterEach(func() {
@@ -124,6 +128,7 @@ var _ = ginkgo.Describe("[vol-allocation] Policy driven volume space allocation 
 		}
 		if guestCluster {
 			svcClient, svNamespace := getSvcClientAndNamespace()
+			setResourceQuota(svcClient, svNamespace, rqLimit)
 			dumpSvcNsEventsOnTestFailure(svcClient, svNamespace)
 		}
 		if wcpVsanDirectCluster && supervisorCluster {
@@ -160,7 +165,8 @@ var _ = ginkgo.Describe("[vol-allocation] Policy driven volume space allocation 
 			10	Deleted the SPBM polices created in step 1
 	*/
 	ginkgo.It("[ef-svc-volallowcation][csi-block-vanilla][csi-block-vanilla-parallelized][csi-guest][csi-supervisor]"+
-		"[csi-wcp-vsan-direct][ef-vks-thickthin][cf-vanilla-block][pq-n1-vanilla-block][pq-n2-vanilla-block]"+
+		"[csi-wcp-vsan-direct][cf-vanilla-block][pq-n1-vanilla-block]"+
+		"[pq-n2-vanilla-block][vks-thickthin-exp-nonprod]"+
 		"Verify Thin, EZT, LZT volume creation via SPBM policies", ginkgo.Label(p0, vanilla, block, thickThin, wcp,
 		tkg, windows, stable, vsanDirect, vc70), func() {
 
@@ -418,7 +424,8 @@ var _ = ginkgo.Describe("[vol-allocation] Policy driven volume space allocation 
 		10. Deleted the SPBM policies created in step 1
 	*/
 	ginkgo.It("[ef-f-svc-volallowcation][csi-block-vanilla][csi-guest][csi-supervisor][csi-wcp-vsan-direct]"+
-		"[pq-vanilla-block][pq-n1-vanilla-block][pq-n2-vanilla-block][pq-vks-thickthin]Fill LZT/EZT"+
+		"[pq-vanilla-block][pq-n1-vanilla-block][pq-n2-vanilla-block]"+
+		"[vks-thickthin-exp-nonprod] Fill LZT/EZT"+
 		" volume", ginkgo.Label(p0, vanilla, block, thickThin, wcp, tkg, windows, stable, vsanDirect, vc70), func() {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -673,7 +680,8 @@ var _ = ginkgo.Describe("[vol-allocation] Policy driven volume space allocation 
 		8. Deleted the SPBM policy created in step 1
 	*/
 	ginkgo.It("[ef-f-svc-volallowcation-neg][csi-block-vanilla][csi-guest][csi-supervisor][csi-wcp-vsan-direct]"+
-		"[pq-vanilla-block][pq-n1-vanilla-block][pq-n2-vanilla-block][pq-vks-thickthin] Verify large EZT volume "+
+		"[pq-vanilla-block][pq-n1-vanilla-block][pq-n2-vanilla-block]"+
+		"[vks-thickthin-exp-nonprod] Verify large EZT volume "+
 		"creation which takes longer than vpxd timeout", ginkgo.Label(p0, vanilla, block, thickThin, wcp,
 		tkg, windows, stable, vsanDirect, vc70), func() {
 
@@ -882,7 +890,8 @@ var _ = ginkgo.Describe("[vol-allocation] Policy driven volume space allocation 
 		11	Deleted the SPBM policy created in step 1
 	*/
 	ginkgo.It("[ef-f-svc-volallowcation][csi-block-vanilla][csi-guest][csi-supervisor][csi-wcp-vsan-direct]"+
-		"[pq-vanilla-block][pq-n1-vanilla-block][pq-n2-vanilla-block]Verify EZT online volume expansion to a "+
+		"[pq-vanilla-block][pq-n1-vanilla-block][pq-n2-vanilla-block]"+
+		"[vks-thickthin-exp-nonprod]Verify EZT online volume expansion to a "+
 		"large size which takes longer than vpxd timeout", ginkgo.Label(p0, vanilla, block, thickThin, wcp, windows,
 		tkg, stable, vsanDirect, vc70), func() {
 
@@ -1160,7 +1169,8 @@ var _ = ginkgo.Describe("[vol-allocation] Policy driven volume space allocation 
 		12	Deleted the SPBM policy created in step 1
 	*/
 	ginkgo.It("[ef-f-vanilla-block][ef-f-svc-volallowcation][csi-block-vanilla][csi-guest][csi-supervisor]"+
-		"[csi-wcp-vsan-direct] Verify online LZT/EZT volume expansion of attached volumes "+
+		"[csi-wcp-vsan-direct][vks-thickthin-exp-nonprod] Verify online LZT/EZT volume expansion "+
+		"of attached volumes "+
 		"with IO", ginkgo.Label(p0, vanilla, block, thickThin, wcp, tkg, stable,
 		vsanDirect, vc70), func() {
 
@@ -1452,7 +1462,24 @@ var _ = ginkgo.Describe("[vol-allocation] Policy driven volume space allocation 
 
 		ginkgo.By("Verify the data on the PVCs match what was written in step 7")
 		for i, pod := range pods {
+			framework.Logf("Starting verification for pod %s", pod.Name)
+
+			// Wait for the file to actually exist and be readable.
+			gomega.Eventually(func() bool {
+				findCmd := "find /mnt/volume1 -type f | head -n 1"
+				actualFile := strings.TrimSpace(fpod.ExecShellInPod(ctx, f, pod.Name, findCmd))
+				if actualFile == "" {
+					return false
+				}
+				// Force a sync to ensure the expansion didn't leave data in cache
+				fpod.ExecShellInPod(ctx, f, pod.Name, "sync")
+				return true
+			}, "3m", "20s").Should(gomega.BeTrue(), "File not found in mount point after expansion")
+
+			// data comparison
+			framework.Logf("File found. Running official verifyKnownDataInPod for pod %s", pod.Name)
 			verifyKnownDataInPod(f, client, pod, testdataFile, fsSizes[i]-spareSpace)
+			framework.Logf("Data integrity verified successfully for pod %s", pod.Name)
 		}
 	})
 
@@ -1486,7 +1513,8 @@ var _ = ginkgo.Describe("[vol-allocation] Policy driven volume space allocation 
 	*/
 	ginkgo.It("[ef-vanilla-block][pq-n1-vanilla-block][pq-n2-vanilla-block][ef-f-svc-volallowcation][cflater-wcp]"+
 		"[csi-supervisor][csi-block-vanilla][csi-block-vanilla-parallelized][csi-guest][csi-wcp-vsan-direct]"+
-		"[pq-vks-thickthin] Relocate volume to another same type datastore", ginkgo.Label(p0, vanilla, block,
+		"[vks-thickthin-exp-nonprod] Relocate volume to another "+
+		"same type datastore", ginkgo.Label(p0, vanilla, block,
 		thickThin, wcp, tkg, stable, vsanDirect, vc70), func() {
 
 		ctx, cancel := context.WithCancel(context.Background())
@@ -1807,7 +1835,8 @@ var _ = ginkgo.Describe("[vol-allocation] Policy driven volume space allocation 
 		13.	Deleted the SPBM policy created in step 1
 	*/
 	ginkgo.It("[ef-vanilla-block][pq-n1-vanilla-block][pq-n2-vanilla-block][ef-f-svc-volallowcation][csi-guest]"+
-		"[csi-supervisor][csi-block-vanilla][csi-wcp-vsan-direct][ef-vks-thickthin]Verify EZT offline volume "+
+		"[csi-supervisor][csi-block-vanilla][csi-wcp-vsan-direct]"+
+		"[vks-thickthin-exp-nonprod]Verify EZT offline volume "+
 		"expansion", ginkgo.Label(p0, vanilla, block, thickThin, wcp, tkg, windows, stable, vsanDirect, vc70), func() {
 
 		ctx, cancel := context.WithCancel(context.Background())
@@ -2383,7 +2412,8 @@ var _ = ginkgo.Describe("[vol-allocation] Policy driven volume space allocation 
 		12	Deleted the SPBM policies created in step 1
 	*/
 	ginkgo.It("[pq-f-svc-volallowcation-neg][csi-block-vanilla][csi-guest][csi-supervisor][pq-vanilla-block]"+
-		"[pq-n1-vanilla-block][pq-n2-vanilla-block][pq-vks-thickthin]Verify expansion during Thin -> EZT, "+
+		"[pq-n1-vanilla-block][pq-n2-vanilla-block]"+
+		"[vks-thickthin-exp-nonprod] Verify expansion during Thin -> EZT, "+
 		"LZT -> EZT conversion (should take >vpxd task timeout)", ginkgo.Label(p0, vanilla, block, thickThin, wcp,
 		tkg, windows, stable, vc70), func() {
 

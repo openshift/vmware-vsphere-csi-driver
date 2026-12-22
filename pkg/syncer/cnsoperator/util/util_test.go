@@ -18,10 +18,13 @@ package util
 
 import (
 	"context"
+	"errors"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	vmoperatortypes "github.com/vmware-tanzu/vm-operator/api/v1alpha2"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -32,8 +35,22 @@ import (
 	ctrlruntimefake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	cnsoperatorapis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	cnsvolumemetadatav1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumemetadata/v1alpha1"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/unittestcommon"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
 	k8s "sigs.k8s.io/vsphere-csi-driver/v3/pkg/kubernetes"
 )
+
+// newFakeDynamicClientForNetworkSettings returns a fake dynamic client that supports List/Get on
+// netoperator.vmware.com NetworkSettings (registers NetworkSettingsList for the fake tracker).
+func newFakeDynamicClientForNetworkSettings(objects ...runtime.Object) *fake.FakeDynamicClient {
+	scheme := runtime.NewScheme()
+	scheme.AddKnownTypes(networkSettingsGVR.GroupVersion())
+	gvrToListKind := map[schema.GroupVersionResource]string{
+		networkSettingsGVR: "NetworkSettingsList",
+	}
+	return fake.NewSimpleDynamicClientWithCustomListKinds(scheme, gvrToListKind, objects...)
+}
 
 func TestGetSnatIpFromNamespaceNetworkInfo(t *testing.T) {
 	ctx := context.Background()
@@ -373,4 +390,226 @@ func TestPatchObject(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGetTKGVMIP_NetworkStatusNil(t *testing.T) {
+	ctx := context.Background()
+
+	vmNamespace := "test-ns"
+	vmName := "test-vm"
+
+	// Create a VM with Status.Network = nil
+	vm := &vmoperatortypes.VirtualMachine{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      vmName,
+			Namespace: vmNamespace,
+		},
+		Spec: vmoperatortypes.VirtualMachineSpec{
+			ImageName: "test-image",
+			ClassName: "test-class",
+		},
+		Status: vmoperatortypes.VirtualMachineStatus{
+			Network: nil, // <-- key condition for this test
+		},
+	}
+
+	vm.Spec.Network = &vmoperatortypes.VirtualMachineNetworkSpec{}
+	vm.Spec.Network.Interfaces = []vmoperatortypes.VirtualMachineNetworkInterfaceSpec{}
+
+	scheme := runtime.NewScheme()
+
+	err := vmoperatortypes.AddToScheme(scheme)
+	if err != nil {
+		t.Fatalf("Failed to add vmoperator scheme: %v", err)
+	}
+	vmOpClient := ctrlruntimefake.NewClientBuilder().WithScheme(scheme).WithObjects(vm).Build()
+	commonco.ContainerOrchestratorUtility, err = unittestcommon.GetFakeContainerOrchestratorInterface(common.Kubernetes)
+	if err != nil {
+		t.Fatalf("Failed to get container orchestrator: %s", err)
+	}
+
+	ip, err := GetTKGVMIP(
+		ctx,
+		vmOpClient,
+		nil,
+		vmNamespace,
+		vmName,
+		VDSNetworkProvider,
+		false,
+	)
+
+	if err == nil {
+		t.Fatalf("expected error, got nil")
+	}
+
+	if ip != "" {
+		t.Fatalf("expected empty IP, got %q", ip)
+	}
+
+	if !strings.Contains(err.Error(), "virtualMachineInstance.Status.Network is nil for VM") {
+		t.Fatalf("unexpected error message: %v", err)
+	}
+}
+
+func TestGetNetworkProviderFromNetworkSettings_ProviderMapping(t *testing.T) {
+	ctx := context.Background()
+	ns := "test-ns"
+
+	tests := []struct {
+		name     string
+		provider string
+		want     string
+		wantErr  bool
+	}{
+		{"vsphere-distributed", "vsphere-distributed", VDSNetworkProvider, false},
+		{"nsx-tier1", "nsx-tier1", NSXTNetworkProvider, false},
+		{"vpc", "vpc", VPCNetworkProvider, false},
+		{"unknown", "unknown-provider", "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cr := &unstructured.Unstructured{
+				Object: map[string]interface{}{
+					"apiVersion": "netoperator.vmware.com/v1alpha1",
+					"kind":       "NetworkSettings",
+					"metadata":   map[string]interface{}{"name": "settings", "namespace": ns},
+					"provider":   tt.provider,
+				},
+			}
+			dc := newFakeDynamicClientForNetworkSettings()
+			_, err := dc.Resource(networkSettingsGVR).Namespace(ns).Create(ctx, cr, metav1.CreateOptions{})
+			if err != nil {
+				t.Fatalf("create NetworkSettings: %v", err)
+			}
+			got, err := getNetworkProviderFromNetworkSettings(ctx, dc, ns)
+			if tt.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestGetTKGVMIP_NetworkSettingsUnavailable(t *testing.T) {
+	ctx := context.Background()
+	vmNamespace := "test-ns"
+	vmName := "test-vm"
+
+	vm := &vmoperatortypes.VirtualMachine{
+		ObjectMeta: metav1.ObjectMeta{Name: vmName, Namespace: vmNamespace},
+		Spec: vmoperatortypes.VirtualMachineSpec{
+			ImageName: "test-image",
+			ClassName: "test-class",
+			Network:   &vmoperatortypes.VirtualMachineNetworkSpec{},
+		},
+		Status: vmoperatortypes.VirtualMachineStatus{
+			Network: &vmoperatortypes.VirtualMachineNetworkStatus{
+				PrimaryIP4: "192.0.2.1",
+			},
+		},
+	}
+	scheme := runtime.NewScheme()
+	err := vmoperatortypes.AddToScheme(scheme)
+	if err != nil {
+		t.Fatalf("add scheme: %v", err)
+	}
+	vmOpClient := ctrlruntimefake.NewClientBuilder().WithScheme(scheme).WithObjects(vm).Build()
+	commonco.ContainerOrchestratorUtility, err = unittestcommon.GetFakeContainerOrchestratorInterface(common.Kubernetes)
+	if err != nil {
+		t.Fatalf("orchestrator: %v", err)
+	}
+	dc := newFakeDynamicClientForNetworkSettings()
+
+	_, err = GetTKGVMIPFromNetworkSettings(ctx, vmOpClient, dc, vmNamespace, vmName)
+	assert.Error(t, err)
+	assert.True(t, errors.Is(err, ErrNetworkSettingsUnavailable))
+}
+
+func TestGetNetworkProviderFromNetworkSettings_MultipleCRs(t *testing.T) {
+	ctx := context.Background()
+	ns := "test-ns"
+	a := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "netoperator.vmware.com/v1alpha1",
+			"kind":       "NetworkSettings",
+			"metadata": map[string]interface{}{
+				"name": "a", "namespace": ns,
+			},
+			"provider": "vsphere-distributed",
+		},
+	}
+	b := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "netoperator.vmware.com/v1alpha1",
+			"kind":       "NetworkSettings",
+			"metadata": map[string]interface{}{
+				"name": "b", "namespace": ns,
+			},
+			"provider": "vsphere-distributed",
+		},
+	}
+	dc := newFakeDynamicClientForNetworkSettings()
+	_, err := dc.Resource(networkSettingsGVR).Namespace(ns).Create(ctx, a, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("create a: %v", err)
+	}
+	_, err = dc.Resource(networkSettingsGVR).Namespace(ns).Create(ctx, b, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("create b: %v", err)
+	}
+	_, err = getNetworkProviderFromNetworkSettings(ctx, dc, ns)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "expected exactly one NetworkSettings")
+}
+
+func TestGetTKGVMIP_PerNamespaceVDSUsesVMIP(t *testing.T) {
+	ctx := context.Background()
+	vmNamespace := "test-ns"
+	vmName := "test-vm"
+
+	vm := &vmoperatortypes.VirtualMachine{
+		ObjectMeta: metav1.ObjectMeta{Name: vmName, Namespace: vmNamespace},
+		Spec: vmoperatortypes.VirtualMachineSpec{
+			ImageName: "test-image",
+			ClassName: "test-class",
+			Network:   &vmoperatortypes.VirtualMachineNetworkSpec{},
+		},
+		Status: vmoperatortypes.VirtualMachineStatus{
+			Network: &vmoperatortypes.VirtualMachineNetworkStatus{
+				PrimaryIP4: "192.0.2.10",
+			},
+		},
+	}
+	scheme := runtime.NewScheme()
+	err := vmoperatortypes.AddToScheme(scheme)
+	if err != nil {
+		t.Fatalf("add scheme: %v", err)
+	}
+	vmOpClient := ctrlruntimefake.NewClientBuilder().WithScheme(scheme).WithObjects(vm).Build()
+	commonco.ContainerOrchestratorUtility, err = unittestcommon.GetFakeContainerOrchestratorInterface(common.Kubernetes)
+	if err != nil {
+		t.Fatalf("orchestrator: %v", err)
+	}
+	ns := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "netoperator.vmware.com/v1alpha1",
+			"kind":       "NetworkSettings",
+			"metadata": map[string]interface{}{
+				"name":      "arbitrary-network-settings-name",
+				"namespace": vmNamespace,
+			},
+			"provider": "vsphere-distributed",
+		},
+	}
+	dc := newFakeDynamicClientForNetworkSettings()
+	_, err = dc.Resource(networkSettingsGVR).Namespace(vmNamespace).Create(ctx, ns, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("create NetworkSettings: %v", err)
+	}
+
+	ip, err := GetTKGVMIPFromNetworkSettings(ctx, vmOpClient, dc, vmNamespace, vmName)
+	assert.NoError(t, err)
+	assert.Equal(t, "192.0.2.10", ip)
 }

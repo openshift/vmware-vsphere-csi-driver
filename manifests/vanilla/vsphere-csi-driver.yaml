@@ -217,9 +217,10 @@ spec:
             - matchExpressions:
               - key: node-role.kubernetes.io/controlplane
                 operator: Exists
-            - matchExpressions:
-              - key: node-role.kubernetes.io/master
-                operator: Exists
+            # uncomment below matchExpressions if you are on a older version of kubernetes and you are using master nodes
+            # - matchExpressions:
+            #   - key: node-role.kubernetes.io/master
+            #     operator: Exists
       serviceAccountName: vsphere-csi-controller
       tolerations:
         - key: node-role.kubernetes.io/master
@@ -241,7 +242,7 @@ spec:
       dnsPolicy: "Default"
       containers:
         - name: csi-attacher
-          image: registry.k8s.io/sig-storage/csi-attacher:v4.9.0
+          image: registry.k8s.io/sig-storage/csi-attacher:v4.10.0
           args:
             - "--v=4"
             - "--timeout=300s"
@@ -260,7 +261,7 @@ spec:
             - mountPath: /csi
               name: socket-dir
         - name: csi-resizer
-          image: registry.k8s.io/sig-storage/csi-resizer:v1.12.0
+          image: registry.k8s.io/sig-storage/csi-resizer:v2.0.0
           args:
             - "--v=4"
             - "--timeout=300s"
@@ -272,6 +273,7 @@ spec:
             - "--leader-election-lease-duration=120s"
             - "--leader-election-renew-deadline=60s"
             - "--leader-election-retry-period=30s"
+            - "--feature-gates=RecoverVolumeExpansionFailure=false"
           env:
             - name: ADDRESS
               value: /csi/csi.sock
@@ -279,7 +281,7 @@ spec:
             - mountPath: /csi
               name: socket-dir
         - name: vsphere-csi-controller
-          image: registry.k8s.io/csi-vsphere/driver:v3.7.3
+          image: registry.k8s.io/csi-vsphere/driver:v3.8.1
           args:
             - "--fss-name=internal-feature-states.csi.vsphere.vmware.com"
             - "--fss-namespace=$(CSI_NAMESPACE)"
@@ -332,7 +334,7 @@ spec:
             periodSeconds: 180
             failureThreshold: 3
         - name: liveness-probe
-          image: registry.k8s.io/sig-storage/livenessprobe:v2.15.0
+          image: registry.k8s.io/sig-storage/livenessprobe:v2.17.0
           args:
             - "--v=4"
             - "--csi-address=/csi/csi.sock"
@@ -340,7 +342,7 @@ spec:
             - name: socket-dir
               mountPath: /csi
         - name: vsphere-syncer
-          image: registry.k8s.io/csi-vsphere/syncer:v3.7.3
+          image: registry.k8s.io/csi-vsphere/syncer:v3.8.1
           args:
             - "--leader-election"
             - "--leader-election-lease-duration=30s"
@@ -352,7 +354,7 @@ spec:
           imagePullPolicy: "Always"
           ports:
             - containerPort: 2113
-              name: prometheus
+              name: prometheus-sync
               protocol: TCP
           env:
             - name: FULL_SYNC_INTERVAL_MINUTES
@@ -400,7 +402,7 @@ spec:
             - mountPath: /csi
               name: socket-dir
         - name: csi-snapshotter
-          image: registry.k8s.io/sig-storage/csi-snapshotter:v8.2.0
+          image: registry.k8s.io/sig-storage/csi-snapshotter:v8.4.0
           args:
             - "--v=4"
             - "--kube-api-qps=100"
@@ -452,7 +454,7 @@ spec:
       dnsPolicy: "ClusterFirstWithHostNet"
       containers:
         - name: node-driver-registrar
-          image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.13.0
+          image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.14.0
           args:
             - "--v=5"
             - "--csi-address=$(ADDRESS)"
@@ -475,7 +477,7 @@ spec:
               - --mode=kubelet-registration-probe
             initialDelaySeconds: 3
         - name: vsphere-csi-node
-          image: registry.k8s.io/csi-vsphere/driver:v3.7.3
+          image: registry.k8s.io/csi-vsphere/driver:v3.8.1
           args:
             - "--fss-name=internal-feature-states.csi.vsphere.vmware.com"
             - "--fss-namespace=$(CSI_NAMESPACE)"
@@ -533,7 +535,7 @@ spec:
             periodSeconds: 5
             failureThreshold: 3
         - name: liveness-probe
-          image: registry.k8s.io/sig-storage/livenessprobe:v2.15.0
+          image: registry.k8s.io/sig-storage/livenessprobe:v2.17.0
           args:
             - "--v=4"
             - "--csi-address=/csi/csi.sock"
@@ -601,7 +603,7 @@ spec:
       hostNetwork: true
       containers:
         - name: node-driver-registrar
-          image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.13.0
+          image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.14.0
           command:
             - "csi-node-driver-registrar.exe"
           args:
@@ -622,7 +624,7 @@ spec:
             - name: registration-dir
               mountPath: /registration
         - name: vsphere-csi-node
-          image: registry.k8s.io/csi-vsphere/driver:v3.7.3
+          image: registry.k8s.io/csi-vsphere/driver:v3.8.1
           command:
             - "csi.exe"
           args:
@@ -671,7 +673,7 @@ spec:
             periodSeconds: 5
             failureThreshold: 3
         - name: liveness-probe
-          image: registry.k8s.io/sig-storage/livenessprobe:v2.15.0
+          image: registry.k8s.io/sig-storage/livenessprobe:v2.17.0
           command:
             - "livenessprobe.exe"
           args:

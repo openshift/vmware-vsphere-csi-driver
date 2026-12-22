@@ -18,11 +18,14 @@ package syncer
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	snapv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -36,7 +39,13 @@ import (
 	cnsconfig "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	k8s "sigs.k8s.io/vsphere-csi-driver/v3/pkg/kubernetes"
+	cnsoperatortypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/cnsoperator/types"
 )
+
+// Pointer helper function
+func ptrTo[T any](v T) *T {
+	return &v
+}
 
 func TestGenerateVolumeNodeAffinity(t *testing.T) {
 	tests := []struct {
@@ -609,5 +618,1117 @@ func TestPvcsiFullSync_PatchLogic_Integration(t *testing.T) {
 			"ClusterDistribution should be updated")
 	} else {
 		t.Fatal("Expected patch conditions to be met for integration test")
+	}
+}
+
+// TestPVCPatchFunctionality tests PVC patching functionality in pvcsi_fullsync and pvcsi_metadatasyncer
+func TestPVCPatchFunctionality(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	err := v1.AddToScheme(scheme)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name         string
+		setupPVC     func() *v1.PersistentVolumeClaim
+		modifyPVC    func(*v1.PersistentVolumeClaim)
+		expectError  bool
+		validateFunc func(*testing.T, *v1.PersistentVolumeClaim)
+	}{
+		{
+			name: "Add guest cluster labels to PVC",
+			setupPVC: func() *v1.PersistentVolumeClaim {
+				return &v1.PersistentVolumeClaim{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "test-pvc",
+						Namespace: "supervisor-ns",
+						Labels:    map[string]string{},
+					},
+				}
+			},
+			modifyPVC: func(pvc *v1.PersistentVolumeClaim) {
+				// Simulate adding guest cluster labels (from pvcsi_fullsync.go)
+				key := "test-cluster/tkgs"
+				pvc.Labels[key] = "test-cluster-uid"
+			},
+			expectError: false,
+			validateFunc: func(t *testing.T, pvc *v1.PersistentVolumeClaim) {
+				assert.Contains(t, pvc.Labels, "test-cluster/tkgs")
+				assert.Equal(t, "test-cluster-uid", pvc.Labels["test-cluster/tkgs"])
+			},
+		},
+		{
+			name: "Remove guest cluster labels from PVC",
+			setupPVC: func() *v1.PersistentVolumeClaim {
+				return &v1.PersistentVolumeClaim{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "test-pvc",
+						Namespace: "supervisor-ns",
+						Labels: map[string]string{
+							"test-cluster/tkgs": "test-cluster-uid",
+							"other-label":       "other-value",
+						},
+					},
+				}
+			},
+			modifyPVC: func(pvc *v1.PersistentVolumeClaim) {
+				// Simulate removing guest cluster labels (from pvcsi_metadatasyncer.go)
+				key := "test-cluster/tkgs"
+				delete(pvc.Labels, key)
+			},
+			expectError: false,
+			validateFunc: func(t *testing.T, pvc *v1.PersistentVolumeClaim) {
+				assert.NotContains(t, pvc.Labels, "test-cluster/tkgs")
+				assert.Contains(t, pvc.Labels, "other-label")
+			},
+		},
+		{
+			name: "Add CNS finalizer to PVC",
+			setupPVC: func() *v1.PersistentVolumeClaim {
+				return &v1.PersistentVolumeClaim{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:       "test-pvc",
+						Namespace:  "supervisor-ns",
+						Finalizers: []string{"other-finalizer"},
+					},
+				}
+			},
+			modifyPVC: func(pvc *v1.PersistentVolumeClaim) {
+				// Simulate adding CNS finalizer (from pvcsi_fullsync.go)
+				pvc.ObjectMeta.Finalizers = append(pvc.ObjectMeta.Finalizers, cnsoperatortypes.CNSVolumeFinalizer)
+			},
+			expectError: false,
+			validateFunc: func(t *testing.T, pvc *v1.PersistentVolumeClaim) {
+				assert.Contains(t, pvc.Finalizers, cnsoperatortypes.CNSVolumeFinalizer)
+				assert.Contains(t, pvc.Finalizers, "other-finalizer")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Setup
+			pvc := tt.setupPVC()
+			fakeClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(pvc).
+				Build()
+
+			// Create original copy before modification
+			original := pvc.DeepCopy()
+
+			// Apply modifications
+			tt.modifyPVC(pvc)
+
+			// Test PatchObject
+			err := k8s.PatchObject(ctx, fakeClient, original, pvc)
+
+			if tt.expectError {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+
+				// Verify the patch was applied
+				updatedPVC := &v1.PersistentVolumeClaim{}
+				err = fakeClient.Get(ctx, client.ObjectKey{
+					Name:      pvc.Name,
+					Namespace: pvc.Namespace,
+				}, updatedPVC)
+				assert.NoError(t, err)
+
+				// Run validation function
+				if tt.validateFunc != nil {
+					tt.validateFunc(t, updatedPVC)
+				}
+			}
+		})
+	}
+}
+
+// TestVolumeSnapshotPatchFunctionality tests VolumeSnapshot patching functionality
+func TestVolumeSnapshotPatchFunctionality(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	err := snapv1.AddToScheme(scheme)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name         string
+		setupVS      func() *snapv1.VolumeSnapshot
+		modifyVS     func(*snapv1.VolumeSnapshot)
+		expectError  bool
+		validateFunc func(*testing.T, *snapv1.VolumeSnapshot)
+	}{
+		{
+			name: "Add CNS finalizer to VolumeSnapshot",
+			setupVS: func() *snapv1.VolumeSnapshot {
+				return &snapv1.VolumeSnapshot{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:       "test-snapshot",
+						Namespace:  "supervisor-ns",
+						Finalizers: []string{"other-finalizer"},
+					},
+				}
+			},
+			modifyVS: func(vs *snapv1.VolumeSnapshot) {
+				// Simulate adding CNS finalizer (from pvcsi_fullsync.go)
+				vs.ObjectMeta.Finalizers = append(vs.ObjectMeta.Finalizers, cnsoperatortypes.CNSSnapshotFinalizer)
+			},
+			expectError: false,
+			validateFunc: func(t *testing.T, vs *snapv1.VolumeSnapshot) {
+				assert.Contains(t, vs.Finalizers, cnsoperatortypes.CNSSnapshotFinalizer)
+				assert.Contains(t, vs.Finalizers, "other-finalizer")
+			},
+		},
+		{
+			name: "Add guest cluster labels to VolumeSnapshot",
+			setupVS: func() *snapv1.VolumeSnapshot {
+				return &snapv1.VolumeSnapshot{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "test-snapshot",
+						Namespace: "supervisor-ns",
+						Labels:    map[string]string{},
+					},
+				}
+			},
+			modifyVS: func(vs *snapv1.VolumeSnapshot) {
+				// Simulate adding guest cluster labels (from pvcsi_fullsync.go)
+				key := "test-cluster/tkgs"
+				if vs.Labels == nil {
+					vs.Labels = make(map[string]string)
+				}
+				vs.Labels[key] = "test-cluster-uid"
+			},
+			expectError: false,
+			validateFunc: func(t *testing.T, vs *snapv1.VolumeSnapshot) {
+				assert.Contains(t, vs.Labels, "test-cluster/tkgs")
+				assert.Equal(t, "test-cluster-uid", vs.Labels["test-cluster/tkgs"])
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Setup
+			vs := tt.setupVS()
+			fakeClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(vs).
+				Build()
+
+			// Create original copy before modification
+			original := vs.DeepCopy()
+
+			// Apply modifications
+			tt.modifyVS(vs)
+
+			// Test PatchObject
+			err := k8s.PatchObject(ctx, fakeClient, original, vs)
+
+			if tt.expectError {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+
+				// Verify the patch was applied
+				updatedVS := &snapv1.VolumeSnapshot{}
+				err = fakeClient.Get(ctx, client.ObjectKey{
+					Name:      vs.Name,
+					Namespace: vs.Namespace,
+				}, updatedVS)
+				assert.NoError(t, err)
+
+				// Run validation function
+				if tt.validateFunc != nil {
+					tt.validateFunc(t, updatedVS)
+				}
+			}
+		})
+	}
+}
+
+// TestControllerRuntimeClientCreationForSupervisor tests creating controller-runtime clients for supervisor cluster
+func TestControllerRuntimeClientCreationForSupervisor(t *testing.T) {
+	t.Run("Client creation with scheme for VolumeSnapshot", func(t *testing.T) {
+		// Create scheme with VolumeSnapshot support (simulating pvcsi_fullsync.go logic)
+		scheme := runtime.NewScheme()
+		err := snapv1.AddToScheme(scheme)
+		require.NoError(t, err)
+
+		// Verify scheme has VolumeSnapshot registered
+		gvk := snapv1.SchemeGroupVersion.WithKind("VolumeSnapshot")
+		_, err = scheme.New(gvk)
+		assert.NoError(t, err, "VolumeSnapshot should be registered in scheme")
+	})
+
+	t.Run("Scheme registration for core resources", func(t *testing.T) {
+		// Test that core resources are properly registered
+		scheme := runtime.NewScheme()
+		err := v1.AddToScheme(scheme)
+		require.NoError(t, err)
+
+		// Verify scheme has PVC registered
+		gvk := v1.SchemeGroupVersion.WithKind("PersistentVolumeClaim")
+		_, err = scheme.New(gvk)
+		assert.NoError(t, err, "PersistentVolumeClaim should be registered in scheme")
+	})
+}
+
+// TestPatchObjectErrorScenarios tests error handling in PatchObject usage
+func TestPatchObjectErrorScenarios(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	err := v1.AddToScheme(scheme)
+	require.NoError(t, err)
+
+	t.Run("PatchObject with conflicting updates", func(t *testing.T) {
+		pvc := &v1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-pvc",
+				Namespace: "test-ns",
+				Labels:    map[string]string{"initial": "value"},
+			},
+		}
+
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(pvc).
+			Build()
+
+		// Simulate concurrent modification
+		original := pvc.DeepCopy()
+		pvc.Labels["new"] = "label"
+
+		// This should succeed with fake client
+		err := k8s.PatchObject(ctx, fakeClient, original, pvc)
+		assert.NoError(t, err)
+
+		// Verify the change was applied
+		updatedPVC := &v1.PersistentVolumeClaim{}
+		err = fakeClient.Get(ctx, client.ObjectKey{
+			Name:      pvc.Name,
+			Namespace: pvc.Namespace,
+		}, updatedPVC)
+		assert.NoError(t, err)
+		assert.Equal(t, "label", updatedPVC.Labels["new"])
+	})
+
+	t.Run("PatchObject with nil labels map initialization", func(t *testing.T) {
+		pvc := &v1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-pvc",
+				Namespace: "test-ns",
+				// Labels is nil initially
+			},
+		}
+
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(pvc).
+			Build()
+
+		original := pvc.DeepCopy()
+
+		// Initialize labels map (simulating pvcsi_fullsync.go logic)
+		if pvc.Labels == nil {
+			pvc.Labels = make(map[string]string)
+		}
+		pvc.Labels["test-key"] = "test-value"
+
+		err := k8s.PatchObject(ctx, fakeClient, original, pvc)
+		assert.NoError(t, err)
+
+		// Verify labels were added
+		updatedPVC := &v1.PersistentVolumeClaim{}
+		err = fakeClient.Get(ctx, client.ObjectKey{
+			Name:      pvc.Name,
+			Namespace: pvc.Namespace,
+		}, updatedPVC)
+		assert.NoError(t, err)
+		assert.Equal(t, "test-value", updatedPVC.Labels["test-key"])
+	})
+}
+
+// TestReconcileGuestSnapshotAnnotation_SuccessfulAnnotation tests adding change-id annotation from supervisor to guest
+func TestReconcileGuestSnapshotAnnotation_SuccessfulAnnotation(t *testing.T) {
+	ctx := context.Background()
+
+	// Create supervisor VolumeSnapshot with change-id annotation
+	supervisorVS := &snapv1.VolumeSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "snap-supervisor-1",
+			Namespace: "vmware-system-csi",
+			Annotations: map[string]string{
+				common.VolumeSnapshotChangeIDKey: "change-id-abc123",
+			},
+		},
+	}
+
+	// Create guest VolumeSnapshot without change-id annotation
+	guestVS := &snapv1.VolumeSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "snap-guest-1",
+			Namespace:   "guest-ns",
+			Annotations: make(map[string]string),
+		},
+	}
+
+	// Setup fake client with guest snapshot
+	scheme := runtime.NewScheme()
+	_ = snapv1.AddToScheme(scheme)
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(guestVS.DeepCopy()).
+		Build()
+
+	// Call reconcile function
+	err := reconcileGuestSnapshotAnnotation(ctx, supervisorVS, guestVS, fakeClient)
+	assert.NoError(t, err)
+
+	// Verify annotation was added to guest snapshot
+	updatedGuestVS := &snapv1.VolumeSnapshot{}
+	err = fakeClient.Get(ctx, client.ObjectKey{
+		Name:      guestVS.Name,
+		Namespace: guestVS.Namespace,
+	}, updatedGuestVS)
+	assert.NoError(t, err)
+	assert.Equal(t, "change-id-abc123",
+		updatedGuestVS.Annotations[common.VolumeSnapshotChangeIDKey],
+		"Guest snapshot should have change-id annotation from supervisor")
+}
+
+// TestReconcileGuestSnapshotAnnotation_SkipsWhenNoSupervisorAnnotation checks that
+// unannotated supervisor snapshots are skipped
+func TestReconcileGuestSnapshotAnnotation_SkipsWhenNoSupervisorAnnotation(t *testing.T) {
+	ctx := context.Background()
+
+	// Create supervisor VolumeSnapshot WITHOUT change-id annotation
+	supervisorVS := &snapv1.VolumeSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "snap-supervisor-no-id",
+			Namespace:   "vmware-system-csi",
+			Annotations: make(map[string]string),
+		},
+	}
+
+	// Create guest VolumeSnapshot without change-id annotation
+	guestVS := &snapv1.VolumeSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "snap-guest-no-id",
+			Namespace:   "guest-ns",
+			Annotations: make(map[string]string),
+		},
+	}
+
+	// Create guest VSC
+	// Setup fake client
+	scheme := runtime.NewScheme()
+	_ = snapv1.AddToScheme(scheme)
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(guestVS.DeepCopy()).
+		Build()
+
+	// Call reconcile function
+	err := reconcileGuestSnapshotAnnotation(ctx, supervisorVS, guestVS, fakeClient)
+	assert.NoError(t, err)
+
+	// Verify NO annotation was added to guest snapshot
+	updatedGuestVS := &snapv1.VolumeSnapshot{}
+	err = fakeClient.Get(ctx, client.ObjectKey{
+		Name:      guestVS.Name,
+		Namespace: guestVS.Namespace,
+	}, updatedGuestVS)
+	assert.NoError(t, err)
+	assert.NotContains(t, updatedGuestVS.Annotations, common.VolumeSnapshotChangeIDKey,
+		"Guest snapshot should NOT have change-id annotation when supervisor has none")
+}
+
+// TestReconcileGuestSnapshotAnnotation_SkipsWhenAlreadyAnnotated tests skipping when guest already has annotation
+func TestReconcileGuestSnapshotAnnotation_SkipsWhenAlreadyAnnotated(t *testing.T) {
+	ctx := context.Background()
+
+	// Create supervisor VolumeSnapshot with change-id annotation
+	supervisorVS := &snapv1.VolumeSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "snap-supervisor-annotated",
+			Namespace: "vmware-system-csi",
+			Annotations: map[string]string{
+				common.VolumeSnapshotChangeIDKey: "change-id-new",
+			},
+		},
+	}
+
+	// Create guest VolumeSnapshot that ALREADY has a different change-id annotation
+	guestVS := &snapv1.VolumeSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "snap-guest-already-annotated",
+			Namespace: "guest-ns",
+			Annotations: map[string]string{
+				common.VolumeSnapshotChangeIDKey: "change-id-old",
+			},
+		},
+	}
+
+	// Create guest VSC
+	// Setup fake client
+	scheme := runtime.NewScheme()
+	_ = snapv1.AddToScheme(scheme)
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(guestVS.DeepCopy()).
+		Build()
+
+	// Call reconcile function
+	err := reconcileGuestSnapshotAnnotation(ctx, supervisorVS, guestVS, fakeClient)
+	assert.NoError(t, err)
+
+	// Verify annotation was NOT changed (should remain old value)
+	updatedGuestVS := &snapv1.VolumeSnapshot{}
+	err = fakeClient.Get(ctx, client.ObjectKey{
+		Name:      guestVS.Name,
+		Namespace: guestVS.Namespace,
+	}, updatedGuestVS)
+	assert.NoError(t, err)
+	assert.Equal(t, "change-id-old",
+		updatedGuestVS.Annotations[common.VolumeSnapshotChangeIDKey],
+		"Guest snapshot should keep its existing annotation")
+}
+
+// TestReconcileGuestSnapshotAnnotation_PatchError tests error handling when patch fails
+func TestReconcileGuestSnapshotAnnotation_PatchError(t *testing.T) {
+	ctx := context.Background()
+
+	// Create supervisor VolumeSnapshot with change-id annotation
+	supervisorVS := &snapv1.VolumeSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "snap-supervisor-error",
+			Namespace: "vmware-system-csi",
+			Annotations: map[string]string{
+				common.VolumeSnapshotChangeIDKey: "change-id-error",
+			},
+		},
+	}
+
+	// Create guest VolumeSnapshot
+	guestVS := &snapv1.VolumeSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "snap-guest-error",
+			Namespace:   "guest-ns",
+			Annotations: make(map[string]string),
+		},
+	}
+
+	// Create guest VSC
+	// Setup fake client WITHOUT the guest snapshot object (to cause patch error)
+	scheme := runtime.NewScheme()
+	_ = snapv1.AddToScheme(scheme)
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		Build()
+
+	// Call reconcile function - should return error
+	err := reconcileGuestSnapshotAnnotation(ctx, supervisorVS, guestVS, fakeClient)
+	assert.Error(t, err, "Patch should fail when guest snapshot doesn't exist in client")
+}
+
+// TestIsReadyVolumeSnapshotContent_ValidReady tests VSC that is ready
+func TestIsReadyVolumeSnapshotContent_ValidReady(t *testing.T) {
+	vsc := &snapv1.VolumeSnapshotContent{
+		Spec: snapv1.VolumeSnapshotContentSpec{
+			Driver: common.VSphereCSIDriverName,
+			VolumeSnapshotRef: v1.ObjectReference{
+				Name: "valid-name",
+			},
+		},
+		Status: &snapv1.VolumeSnapshotContentStatus{
+			SnapshotHandle: ptrTo("handle-123"),
+			ReadyToUse:     ptrTo(true),
+		},
+	}
+	assert.True(t, isReadyVolumeSnapshotContent(vsc), "Should return true for valid ready VSC")
+}
+
+// TestIsReadyVolumeSnapshotContent_InvalidDriver tests VSC with wrong driver
+func TestIsReadyVolumeSnapshotContent_InvalidDriver(t *testing.T) {
+	vsc := &snapv1.VolumeSnapshotContent{
+		Spec: snapv1.VolumeSnapshotContentSpec{
+			Driver: "different-driver",
+			VolumeSnapshotRef: v1.ObjectReference{
+				Name: "valid-name",
+			},
+		},
+		Status: &snapv1.VolumeSnapshotContentStatus{
+			SnapshotHandle: ptrTo("handle-123"),
+			ReadyToUse:     ptrTo(true),
+		},
+	}
+	assert.False(t, isReadyVolumeSnapshotContent(vsc), "Should return false for VSC with wrong driver")
+}
+
+// TestIsReadyVolumeSnapshotContent_MissingVolumeSnapshotRef tests VSC without VolumeSnapshotRef name
+func TestIsReadyVolumeSnapshotContent_MissingVolumeSnapshotRef(t *testing.T) {
+	vsc := &snapv1.VolumeSnapshotContent{
+		Spec: snapv1.VolumeSnapshotContentSpec{
+			Driver: common.VSphereCSIDriverName,
+			VolumeSnapshotRef: v1.ObjectReference{
+				Name: "",
+			},
+		},
+		Status: &snapv1.VolumeSnapshotContentStatus{
+			SnapshotHandle: ptrTo("handle-123"),
+			ReadyToUse:     ptrTo(true),
+		},
+	}
+	assert.False(t, isReadyVolumeSnapshotContent(vsc), "Should return false for VSC without VolumeSnapshotRef name")
+}
+
+// TestIsReadyVolumeSnapshotContent_NilStatus tests VSC with nil status
+func TestIsReadyVolumeSnapshotContent_NilStatus(t *testing.T) {
+	vsc := &snapv1.VolumeSnapshotContent{
+		Spec: snapv1.VolumeSnapshotContentSpec{
+			Driver: common.VSphereCSIDriverName,
+			VolumeSnapshotRef: v1.ObjectReference{
+				Name: "valid-name",
+			},
+		},
+		Status: nil,
+	}
+	assert.False(t, isReadyVolumeSnapshotContent(vsc), "Should return false for VSC with nil status")
+}
+
+// TestIsReadyVolumeSnapshotContent_NilSnapshotHandle tests VSC with nil snapshot handle
+func TestIsReadyVolumeSnapshotContent_NilSnapshotHandle(t *testing.T) {
+	vsc := &snapv1.VolumeSnapshotContent{
+		Spec: snapv1.VolumeSnapshotContentSpec{
+			Driver: common.VSphereCSIDriverName,
+			VolumeSnapshotRef: v1.ObjectReference{
+				Name: "valid-name",
+			},
+		},
+		Status: &snapv1.VolumeSnapshotContentStatus{
+			SnapshotHandle: nil,
+			ReadyToUse:     ptrTo(true),
+		},
+	}
+	assert.False(t, isReadyVolumeSnapshotContent(vsc), "Should return false for VSC with nil snapshot handle")
+}
+
+// TestIsReadyVolumeSnapshotContent_EmptySnapshotHandle tests VSC with empty snapshot handle
+func TestIsReadyVolumeSnapshotContent_EmptySnapshotHandle(t *testing.T) {
+	vsc := &snapv1.VolumeSnapshotContent{
+		Spec: snapv1.VolumeSnapshotContentSpec{
+			Driver: common.VSphereCSIDriverName,
+			VolumeSnapshotRef: v1.ObjectReference{
+				Name: "valid-name",
+			},
+		},
+		Status: &snapv1.VolumeSnapshotContentStatus{
+			SnapshotHandle: ptrTo(""),
+			ReadyToUse:     ptrTo(true),
+		},
+	}
+	assert.False(t, isReadyVolumeSnapshotContent(vsc), "Should return false for VSC with empty snapshot handle")
+}
+
+// TestIsReadyVolumeSnapshotContent_NotReady tests VSC with ReadyToUse=false
+func TestIsReadyVolumeSnapshotContent_NotReady(t *testing.T) {
+	vsc := &snapv1.VolumeSnapshotContent{
+		Spec: snapv1.VolumeSnapshotContentSpec{
+			Driver: common.VSphereCSIDriverName,
+			VolumeSnapshotRef: v1.ObjectReference{
+				Name: "valid-name",
+			},
+		},
+		Status: &snapv1.VolumeSnapshotContentStatus{
+			SnapshotHandle: ptrTo("handle-123"),
+			ReadyToUse:     ptrTo(false),
+		},
+	}
+	assert.False(t, isReadyVolumeSnapshotContent(vsc), "Should return false for VSC with ReadyToUse=false")
+}
+
+// TestIsReadyVolumeSnapshotContent_NilReadyToUse tests VSC with nil ReadyToUse
+func TestIsReadyVolumeSnapshotContent_NilReadyToUse(t *testing.T) {
+	vsc := &snapv1.VolumeSnapshotContent{
+		Spec: snapv1.VolumeSnapshotContentSpec{
+			Driver: common.VSphereCSIDriverName,
+			VolumeSnapshotRef: v1.ObjectReference{
+				Name: "valid-name",
+			},
+		},
+		Status: &snapv1.VolumeSnapshotContentStatus{
+			SnapshotHandle: ptrTo("handle-123"),
+			ReadyToUse:     nil,
+		},
+	}
+	assert.False(t, isReadyVolumeSnapshotContent(vsc), "Should return false for VSC with nil ReadyToUse")
+}
+
+// ============================================================================
+// High-Level Integration Tests for setGuestClusterDetailsOnSupervisorSnapshot and
+// setChangeIDAnnotationOnGuestClusterSnapshot
+// ============================================================================
+
+// TestSetGuestClusterDetailsOnSupervisorSnapshot_AddsLabelsAndFinalizers tests the high-level function
+func TestSetGuestClusterDetailsOnSupervisorSnapshot_AddsLabelsAndFinalizers(t *testing.T) {
+	ctx := context.Background()
+
+	// Setup supervisor snapshot without labels or finalizers
+	supervisorVS := &snapv1.VolumeSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "supervisor-snap",
+			Namespace:  "vmware-system-csi",
+			Labels:     make(map[string]string),
+			Finalizers: []string{},
+		},
+	}
+
+	scheme := runtime.NewScheme()
+	_ = snapv1.AddToScheme(scheme)
+
+	// Create fake supervisor client with the snapshot
+	supervisorClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(supervisorVS).
+		Build()
+
+	// Test the logic of adding labels and finalizers
+	key := "test-cluster/tkgs"
+	expected := "test-cluster-uid"
+
+	// Simulate what setGuestClusterDetailsOnSupervisorSnapshot does
+	if supervisorVS.Labels == nil {
+		supervisorVS.Labels = make(map[string]string)
+	}
+	supervisorVS.Labels[key] = expected
+
+	if !slices.Contains(supervisorVS.ObjectMeta.Finalizers, cnsoperatortypes.CNSSnapshotFinalizer) {
+		supervisorVS.ObjectMeta.Finalizers = append(supervisorVS.ObjectMeta.Finalizers, cnsoperatortypes.CNSSnapshotFinalizer)
+	}
+
+	// Patch the object
+	original := supervisorVS.DeepCopy()
+	original.Labels = make(map[string]string)
+	original.Finalizers = []string{}
+
+	err := k8s.PatchObject(ctx, supervisorClient, original, supervisorVS)
+	assert.NoError(t, err)
+
+	// Verify the patch was applied
+	updatedVS := &snapv1.VolumeSnapshot{}
+	err = supervisorClient.Get(ctx, client.ObjectKey{
+		Name:      supervisorVS.Name,
+		Namespace: supervisorVS.Namespace,
+	}, updatedVS)
+	assert.NoError(t, err)
+	assert.Equal(t, expected, updatedVS.Labels[key], "Label should be set correctly")
+	assert.Contains(t, updatedVS.Finalizers, cnsoperatortypes.CNSSnapshotFinalizer, "Finalizer should be added")
+}
+
+// TestSetGuestClusterDetailsOnSupervisorSnapshot_PreservesExistingLabelsAndFinalizers tests that existing
+// labels/finalizers are preserved
+func TestSetGuestClusterDetailsOnSupervisorSnapshot_PreservesExistingLabelsAndFinalizers(t *testing.T) {
+	ctx := context.Background()
+
+	supervisorVS := &snapv1.VolumeSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "supervisor-snap",
+			Namespace: "vmware-system-csi",
+			Labels: map[string]string{
+				"existing-label": "existing-value",
+			},
+			Finalizers: []string{"existing-finalizer"},
+		},
+	}
+
+	scheme := runtime.NewScheme()
+	_ = snapv1.AddToScheme(scheme)
+
+	supervisorClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(supervisorVS).
+		Build()
+
+	// Simulate adding new label while preserving existing one
+	key := "test-cluster/tkgs"
+	supervisorVS.Labels[key] = "test-cluster-uid"
+
+	// Add finalizer if not present
+	if !slices.Contains(supervisorVS.ObjectMeta.Finalizers, cnsoperatortypes.CNSSnapshotFinalizer) {
+		supervisorVS.ObjectMeta.Finalizers = append(supervisorVS.ObjectMeta.Finalizers, cnsoperatortypes.CNSSnapshotFinalizer)
+	}
+
+	// Patch the object
+	original := supervisorVS.DeepCopy()
+	original.Labels = map[string]string{"existing-label": "existing-value"}
+	original.Finalizers = []string{"existing-finalizer"}
+
+	err := k8s.PatchObject(ctx, supervisorClient, original, supervisorVS)
+	assert.NoError(t, err)
+
+	// Verify both old and new labels/finalizers are present
+	updatedVS := &snapv1.VolumeSnapshot{}
+	err = supervisorClient.Get(ctx, client.ObjectKey{
+		Name:      supervisorVS.Name,
+		Namespace: supervisorVS.Namespace,
+	}, updatedVS)
+	assert.NoError(t, err)
+	assert.Equal(t, "existing-value", updatedVS.Labels["existing-label"], "Existing label should be preserved")
+	assert.Equal(t, "test-cluster-uid", updatedVS.Labels["test-cluster/tkgs"], "New label should be added")
+	assert.Contains(t, updatedVS.Finalizers, "existing-finalizer", "Existing finalizer should be preserved")
+	assert.Contains(t, updatedVS.Finalizers, cnsoperatortypes.CNSSnapshotFinalizer, "New finalizer should be added")
+}
+
+// TestSetChangeIDAnnotationOnGuestClusterSnapshot_AddsChangeIDAnnotation tests annotation reconciliation
+func TestSetChangeIDAnnotationOnGuestClusterSnapshot_AddsChangeIDAnnotation(t *testing.T) {
+	ctx := context.Background()
+
+	// Setup supervisor snapshot with change-id annotation
+	supervisorVS := &snapv1.VolumeSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "supervisor-snap",
+			Namespace: "vmware-system-csi",
+			Annotations: map[string]string{
+				common.VolumeSnapshotChangeIDKey: "change-id-123",
+			},
+		},
+	}
+
+	// Setup guest snapshot without change-id annotation
+	guestVS := &snapv1.VolumeSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "guest-snap",
+			Namespace:   "default",
+			Annotations: make(map[string]string),
+		},
+	}
+
+	scheme := runtime.NewScheme()
+	_ = snapv1.AddToScheme(scheme)
+
+	guestClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(guestVS).
+		Build()
+
+	// Simulate what reconcileGuestSnapshotAnnotation does
+	supervisorChangeID := supervisorVS.Annotations[common.VolumeSnapshotChangeIDKey]
+	if guestVS.Annotations == nil {
+		guestVS.Annotations = make(map[string]string)
+	}
+	guestVS.Annotations[common.VolumeSnapshotChangeIDKey] = supervisorChangeID
+
+	// Patch the object
+	original := guestVS.DeepCopy()
+	original.Annotations = make(map[string]string)
+
+	err := k8s.PatchObject(ctx, guestClient, original, guestVS)
+	assert.NoError(t, err)
+
+	// Verify the annotation was added
+	updatedVS := &snapv1.VolumeSnapshot{}
+	err = guestClient.Get(ctx, client.ObjectKey{
+		Name:      guestVS.Name,
+		Namespace: guestVS.Namespace,
+	}, updatedVS)
+	assert.NoError(t, err)
+	assert.Equal(t, "change-id-123", updatedVS.Annotations[common.VolumeSnapshotChangeIDKey],
+		"Change-id annotation should be added from supervisor")
+}
+
+// TestSetChangeIDAnnotationOnGuestClusterSnapshot_SkipsWhenAlreadyAnnotated tests that existing
+// annotation is not overwritten
+func TestSetChangeIDAnnotationOnGuestClusterSnapshot_SkipsWhenAlreadyAnnotated(t *testing.T) {
+	supervisorVS := &snapv1.VolumeSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "supervisor-snap",
+			Namespace: "vmware-system-csi",
+			Annotations: map[string]string{
+				common.VolumeSnapshotChangeIDKey: "new-change-id",
+			},
+		},
+	}
+
+	guestVS := &snapv1.VolumeSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "guest-snap",
+			Namespace: "default",
+			Annotations: map[string]string{
+				common.VolumeSnapshotChangeIDKey: "old-change-id",
+			},
+		},
+	}
+
+	// Simulate reconcileGuestSnapshotAnnotation logic - should not update if guest already has annotation
+	supervisorChangeID := supervisorVS.Annotations[common.VolumeSnapshotChangeIDKey]
+	guestChangeID, guestHasChangeID := guestVS.Annotations[common.VolumeSnapshotChangeIDKey]
+
+	// The reconcile function only adds/updates if supervisor has annotation and guest doesn't or has empty value
+	if guestHasChangeID && guestChangeID != "" {
+		// Skip - guest already has a non-empty change-id
+		// so we don't patch
+	} else {
+		// Would patch in real function
+		if guestVS.Annotations == nil {
+			guestVS.Annotations = make(map[string]string)
+		}
+		guestVS.Annotations[common.VolumeSnapshotChangeIDKey] = supervisorChangeID
+	}
+
+	// Verify guest annotation was NOT changed (still has old value)
+	assert.Equal(t, "old-change-id", guestVS.Annotations[common.VolumeSnapshotChangeIDKey],
+		"Existing guest annotation should not be overwritten")
+}
+
+// Owner-reference apiVersions a CnsVolumeMetadata can carry. A legacy guest cluster is
+// owned by a TanzuKubernetesCluster; a non-legacy one by a Cluster API Cluster, whose
+// served version changes over time (v1beta1 is unserved from VKS 3.10 onwards).
+const (
+	cleanupLegacyTKCAPIVersion = "run.tanzu.vmware.com/v1alpha1"
+	cleanupCAPIV1beta1         = "cluster.x-k8s.io/v1beta1"
+	cleanupCAPIV1beta2         = "cluster.x-k8s.io/v1beta2"
+
+	cleanupThisGCUID   = "guest-cluster-a-uid"
+	cleanupThisGCName  = "guest-cluster-a"
+	cleanupLegacyGCUID = "guest-cluster-a-legacy-tkc-uid"
+	cleanupOtherGCUID  = "guest-cluster-b-uid"
+	cleanupOtherGCName = "guest-cluster-b"
+	cleanupSupervisor  = "supervisor-ns"
+)
+
+// cleanupOwnedBy sets the name of the single owner reference of a test CnsVolumeMetadata.
+func cleanupOwnedBy(cvm *cnsvolumemetadatav1alpha1.CnsVolumeMetadata,
+	ownerName string) *cnsvolumemetadatav1alpha1.CnsVolumeMetadata {
+	cvm.OwnerReferences[0].Name = ownerName
+	return cvm
+}
+
+// newCleanupTestCVM builds a CnsVolumeMetadata for the cleanUpCnsVolumeMetadata tests.
+// An empty ownerAPIVersion means the CR carries no owner references at all.
+func newCleanupTestCVM(name, guestClusterID, entityName, entityNamespace string,
+	entityType cnsvolumemetadatav1alpha1.CnsOperatorEntityType,
+	ownerAPIVersion string) *cnsvolumemetadatav1alpha1.CnsVolumeMetadata {
+	cvm := &cnsvolumemetadatav1alpha1.CnsVolumeMetadata{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: cleanupSupervisor,
+		},
+		Spec: cnsvolumemetadatav1alpha1.CnsVolumeMetadataSpec{
+			GuestClusterID: guestClusterID,
+			EntityName:     entityName,
+			Namespace:      entityNamespace,
+			EntityType:     entityType,
+		},
+	}
+	if ownerAPIVersion != "" {
+		kind := "Cluster"
+		if ownerAPIVersion == cleanupLegacyTKCAPIVersion {
+			kind = "TanzuKubernetesCluster"
+		}
+		cvm.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: ownerAPIVersion,
+			Kind:       kind,
+			Name:       "owning-cluster",
+		}}
+	}
+	return cvm
+}
+
+// TestCleanUpCnsVolumeMetadata covers the legacy-leftover cleanup performed on every pvcsi
+// full sync. The cleanup must delete duplicate CnsVolumeMetadata left behind by the legacy
+// to non-legacy guest cluster migration, without touching CRs owned by a Cluster API
+// Cluster at any served apiVersion, and without ever looking at another guest cluster's CRs.
+func TestCleanUpCnsVolumeMetadata(t *testing.T) {
+	const (
+		pvcEntity = cnsvolumemetadatav1alpha1.CnsOperatorEntityTypePVC
+		podEntity = cnsvolumemetadatav1alpha1.CnsOperatorEntityTypePOD
+	)
+
+	tests := []struct {
+		name string
+		objs []*cnsvolumemetadatav1alpha1.CnsVolumeMetadata
+		// emptyGCName runs the cleanup with no guest cluster name configured.
+		emptyGCName bool
+		// kept lists the CR names expected to still exist after the cleanup.
+		kept []string
+	}{
+		{
+			// The guest cluster ID changed on upgrade (TKC UID to Cluster UID), so the leftover
+			// carries the old ID and is recognised by the name of its owner.
+			name: "upgrade leftover with the old cluster ID is deleted, current CR on v1beta1 is kept",
+			objs: []*cnsvolumemetadatav1alpha1.CnsVolumeMetadata{
+				cleanupOwnedBy(newCleanupTestCVM("leftover", cleanupLegacyGCUID, "data-0", "default",
+					pvcEntity, cleanupLegacyTKCAPIVersion), cleanupThisGCName),
+				cleanupOwnedBy(newCleanupTestCVM("current", cleanupThisGCUID, "data-0", "default",
+					pvcEntity, cleanupCAPIV1beta1), cleanupThisGCName),
+			},
+			kept: []string{"current"},
+		},
+		{
+			// Guards against wiping the cluster when the current CR is already on v1beta2.
+			name: "upgrade leftover with the old cluster ID is deleted, current CR on v1beta2 is kept",
+			objs: []*cnsvolumemetadatav1alpha1.CnsVolumeMetadata{
+				cleanupOwnedBy(newCleanupTestCVM("leftover", cleanupLegacyGCUID, "data-0", "default",
+					pvcEntity, cleanupLegacyTKCAPIVersion), cleanupThisGCName),
+				cleanupOwnedBy(newCleanupTestCVM("current", cleanupThisGCUID, "data-0", "default",
+					pvcEntity, cleanupCAPIV1beta2), cleanupThisGCName),
+			},
+			kept: []string{"current"},
+		},
+		{
+			name: "upgrade leftover without a current duplicate is kept",
+			objs: []*cnsvolumemetadatav1alpha1.CnsVolumeMetadata{
+				cleanupOwnedBy(newCleanupTestCVM("leftover", cleanupLegacyGCUID, "data-0", "default",
+					pvcEntity, cleanupLegacyTKCAPIVersion), cleanupThisGCName),
+			},
+			kept: []string{"leftover"},
+		},
+		{
+			// Another cluster has a different ID and a different name, so its CRs are not ours
+			// even when the entity matches one of ours.
+			name: "another guest cluster's legacy CR is kept when this cluster has the same entity",
+			objs: []*cnsvolumemetadatav1alpha1.CnsVolumeMetadata{
+				cleanupOwnedBy(newCleanupTestCVM("theirs-legacy", cleanupOtherGCUID, "data-0", "default",
+					pvcEntity, cleanupLegacyTKCAPIVersion), cleanupOtherGCName),
+				cleanupOwnedBy(newCleanupTestCVM("current", cleanupThisGCUID, "data-0", "default",
+					pvcEntity, cleanupCAPIV1beta2), cleanupThisGCName),
+			},
+			kept: []string{"theirs-legacy", "current"},
+		},
+		{
+			// With no cluster name configured an empty owner name must not match every CR.
+			name:        "no configured cluster name does not match leftovers by owner name",
+			emptyGCName: true,
+			objs: []*cnsvolumemetadatav1alpha1.CnsVolumeMetadata{
+				cleanupOwnedBy(newCleanupTestCVM("leftover", cleanupLegacyGCUID, "data-0", "default",
+					pvcEntity, cleanupLegacyTKCAPIVersion), ""),
+				cleanupOwnedBy(newCleanupTestCVM("current", cleanupThisGCUID, "data-0", "default",
+					pvcEntity, cleanupCAPIV1beta2), cleanupThisGCName),
+			},
+			kept: []string{"leftover", "current"},
+		},
+		{
+			name: "legacy owner without a duplicate is kept",
+			objs: []*cnsvolumemetadatav1alpha1.CnsVolumeMetadata{
+				newCleanupTestCVM("legacy-only", cleanupThisGCUID, "data-0", "default",
+					pvcEntity, cleanupLegacyTKCAPIVersion),
+			},
+			kept: []string{"legacy-only"},
+		},
+		{
+			name: "CAPI v1beta1 owners are kept even when duplicated",
+			objs: []*cnsvolumemetadatav1alpha1.CnsVolumeMetadata{
+				newCleanupTestCVM("beta1-a", cleanupThisGCUID, "data-0", "default",
+					pvcEntity, cleanupCAPIV1beta1),
+				newCleanupTestCVM("beta1-b", cleanupThisGCUID, "data-0", "default",
+					pvcEntity, cleanupCAPIV1beta1),
+			},
+			kept: []string{"beta1-a", "beta1-b"},
+		},
+		{
+			// Regression test: an exact-match check against the old v1beta1 apiVersion would
+			// classify both of these as legacy and delete the live metadata.
+			name: "CAPI v1beta2 owners are kept even when duplicated",
+			objs: []*cnsvolumemetadatav1alpha1.CnsVolumeMetadata{
+				newCleanupTestCVM("beta2-a", cleanupThisGCUID, "data-0", "default",
+					pvcEntity, cleanupCAPIV1beta2),
+				newCleanupTestCVM("beta2-b", cleanupThisGCUID, "data-0", "default",
+					pvcEntity, cleanupCAPIV1beta2),
+			},
+			kept: []string{"beta2-a", "beta2-b"},
+		},
+		{
+			// Regression test for cross-guest-cluster scoping: entity names are only unique
+			// within a guest cluster, so counting duplicates across clusters would make each
+			// cluster delete the other's metadata.
+			name: "same entity in two guest clusters, both legacy, is not a duplicate",
+			objs: []*cnsvolumemetadatav1alpha1.CnsVolumeMetadata{
+				newCleanupTestCVM("mine", cleanupThisGCUID, "data-0", "default",
+					pvcEntity, cleanupLegacyTKCAPIVersion),
+				newCleanupTestCVM("theirs", cleanupOtherGCUID, "data-0", "default",
+					pvcEntity, cleanupLegacyTKCAPIVersion),
+			},
+			kept: []string{"mine", "theirs"},
+		},
+		{
+			name: "another guest cluster's duplicates are never deleted by this syncer",
+			objs: []*cnsvolumemetadatav1alpha1.CnsVolumeMetadata{
+				newCleanupTestCVM("theirs-legacy", cleanupOtherGCUID, "data-0", "default",
+					pvcEntity, cleanupLegacyTKCAPIVersion),
+				newCleanupTestCVM("theirs-current", cleanupOtherGCUID, "data-0", "default",
+					pvcEntity, cleanupCAPIV1beta2),
+			},
+			kept: []string{"theirs-legacy", "theirs-current"},
+		},
+		{
+			// The duplicate key includes EntityType, so a Pod and a PVC that happen to share
+			// a name in one namespace are distinct entities rather than duplicates.
+			name: "PVC and POD sharing a name in one namespace are not duplicates",
+			objs: []*cnsvolumemetadatav1alpha1.CnsVolumeMetadata{
+				newCleanupTestCVM("pvc-data", cleanupThisGCUID, "data", "default",
+					pvcEntity, cleanupLegacyTKCAPIVersion),
+				newCleanupTestCVM("pod-data", cleanupThisGCUID, "data", "default",
+					podEntity, cleanupLegacyTKCAPIVersion),
+			},
+			kept: []string{"pvc-data", "pod-data"},
+		},
+		{
+			name: "CRs without owner references are kept",
+			objs: []*cnsvolumemetadatav1alpha1.CnsVolumeMetadata{
+				newCleanupTestCVM("no-owner-a", cleanupThisGCUID, "data-0", "default",
+					pvcEntity, ""),
+				newCleanupTestCVM("no-owner-b", cleanupThisGCUID, "data-0", "default",
+					pvcEntity, ""),
+			},
+			kept: []string{"no-owner-a", "no-owner-b"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			scheme := runtime.NewScheme()
+			require.NoError(t, cnsoperatorapis.AddToScheme(scheme))
+
+			list := &cnsvolumemetadatav1alpha1.CnsVolumeMetadataList{}
+			builder := fake.NewClientBuilder().WithScheme(scheme)
+			for _, o := range tt.objs {
+				builder = builder.WithObjects(o.DeepCopy())
+				list.Items = append(list.Items, *o.DeepCopy())
+			}
+
+			gcName := cleanupThisGCName
+			if tt.emptyGCName {
+				gcName = ""
+			}
+			metadataSyncer := &metadataSyncInformer{
+				cnsOperatorClient: builder.Build(),
+				configInfo: &cnsconfig.ConfigurationInfo{
+					Cfg: &cnsconfig.Config{
+						GC: cnsconfig.GCConfig{
+							TanzuKubernetesClusterUID:  cleanupThisGCUID,
+							TanzuKubernetesClusterName: gcName,
+						},
+					},
+				},
+			}
+
+			cleanUpCnsVolumeMetadata(ctx, metadataSyncer, list)
+
+			remaining := &cnsvolumemetadatav1alpha1.CnsVolumeMetadataList{}
+			require.NoError(t, metadataSyncer.cnsOperatorClient.List(ctx, remaining,
+				client.InNamespace(cleanupSupervisor)))
+			var got []string
+			for _, item := range remaining.Items {
+				got = append(got, item.Name)
+			}
+			slices.Sort(got)
+			want := slices.Clone(tt.kept)
+			slices.Sort(want)
+			assert.Equal(t, want, got, "unexpected set of surviving CnsVolumeMetadata CRs")
+		})
 	}
 }

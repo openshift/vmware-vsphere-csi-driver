@@ -853,25 +853,10 @@ func ListSnapshotsUtil(ctx context.Context, volManager cnsvolume.Manager, volume
 		return snapshots, "", nil
 	} else if volumeID != "" {
 		// Retrieve all snapshots for a volume-id
-		// Check if the volume-id specified is of Block type.
-		queryFilter := cnstypes.CnsQueryFilter{
-			VolumeIds: []cnstypes.CnsVolumeId{{Id: volumeID}},
-		}
-		querySelection := cnstypes.CnsQuerySelection{
-			Names: []string{string(cnstypes.QuerySelectionNameTypeVolumeType)},
-		}
-		// Validate that the volume-id is of block volume type.
-		queryResult, err := utils.QueryVolumeUtil(ctx, volManager, queryFilter, &querySelection)
-		if err != nil {
-			return nil, "", logger.LogNewErrorCodef(log, codes.Internal,
-				"queryVolumeUtil failed with err=%+v", err)
-		}
-
-		if len(queryResult.Volumes) == 0 {
-			return nil, "", logger.LogNewErrorCodef(log, codes.Internal,
-				"volumeID %q not found in QueryVolumeUtil", volumeID)
-		}
-		if queryResult.Volumes[0].VolumeType == FileVolumeType {
+		// Check if the volume-id is a file volume using prefix pattern.
+		// File volumes have "file:" prefix, avoiding expensive CNS QueryVolume call.
+		const FileVolumePrefix = "file:"
+		if strings.HasPrefix(volumeID, FileVolumePrefix) {
 			return nil, "", logger.LogNewErrorCodef(log, codes.Unimplemented,
 				"ListSnapshot for file volume: %q not supported", volumeID)
 		}
@@ -1226,31 +1211,20 @@ func DeleteSnapshotUtil(ctx context.Context, volumeManager cnsvolume.Manager, cs
 }
 
 // GetCnsVolumeType is the helper function that determines the volume type based on the volume-id
-func GetCnsVolumeType(ctx context.Context, volumeManager cnsvolume.Manager, volumeId string) (string, error) {
+// GetCnsVolumeType is the helper function that determines the volume type based on the volume-id prefix.
+// If volume ID begins with "file:", it is a file volume, otherwise it is a block volume.
+func GetCnsVolumeType(ctx context.Context, volumeId string) string {
 	log := logger.GetLogger(ctx)
 	var volumeType string
-	queryFilter := cnstypes.CnsQueryFilter{
-		VolumeIds: []cnstypes.CnsVolumeId{{Id: volumeId}},
-	}
-	querySelection := cnstypes.CnsQuerySelection{
-		Names: []string{
-			string(cnstypes.QuerySelectionNameTypeVolumeType),
-		},
-	}
-	// Select only the volume type.
-	queryResult, err := volumeManager.QueryAllVolume(ctx, queryFilter, querySelection)
-	if err != nil {
-		return "", logger.LogNewErrorCodef(log, codes.Internal,
-			"queryVolume failed for volumeID: %q with err=%+v", volumeId, err)
+	// Determine volume type based on volume ID prefix
+	if strings.HasPrefix(volumeId, "file:") || strings.HasPrefix(volumeId, FVSVolumeIDPrefix) {
+		volumeType = FileVolumeType
+	} else {
+		volumeType = BlockVolumeType
 	}
 
-	if len(queryResult.Volumes) == 0 {
-		log.Infof("volume: %s not found during query while determining CNS volume type", volumeId)
-		return "", ErrNotFound
-	}
-	volumeType = queryResult.Volumes[0].VolumeType
-	log.Infof("volume: %s is of type: %s", volumeId, volumeType)
-	return volumeType, nil
+	log.Infof("volume: %s is of type: %s (determined from volume ID prefix)", volumeId, volumeType)
+	return volumeType
 }
 
 // GetNodeVMsWithAccessToDatastore finds out NodeVMs which have access to the given
@@ -1410,4 +1384,24 @@ func createCryptoSpec(oldKeyID, newKeyID *vim25types.CryptoKeyId) vim25types.Bas
 	}
 
 	return &vim25types.CryptoSpecShallowRecrypt{NewKeyId: *newKeyID}
+}
+
+// SetVolumeCbtFlagsUtil is the helper function to set CBT flags for the given volume.
+func SetVolumeCbtFlagsUtil(ctx context.Context, volumeManager cnsvolume.Manager, volumeID string) error {
+	err := volumeManager.SetVolumeControlFlags(ctx, volumeID,
+		[]string{string(cnstypes.CnsVolumeControlFlagsEnableChangedBlockTracking)})
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+// ClearVolumeCbtFlagsUtil is the helper function to clear CBT flags for the given volume.
+func ClearVolumeCbtFlagsUtil(ctx context.Context, volumeManager cnsvolume.Manager, volumeID string) error {
+	err := volumeManager.ClearVolumeControlFlags(ctx, volumeID,
+		[]string{string(cnstypes.CnsVolumeControlFlagsEnableChangedBlockTracking)})
+	if err != nil {
+		return err
+	}
+	return nil
 }
